@@ -14,15 +14,17 @@
 
 ## Required behavior
 
-- Keep the default path fast. Automatic mutation is allowed only after a recent captiveagent log proves the local-proxy/interface conflict; always back up first.
+- Keep the default path read-only first. If it cannot confirm open internet or produce a usable portal path, automatically back up and repair once. Also repair before opening a found portal when system proxies or custom DNS remain enabled.
 - Open at most one browser page per run.
 - Probe both hostnames and IP addresses over plain HTTP with system proxies bypassed.
 - Preserve support for HTTP Location/Refresh, JavaScript redirects, Meta Refresh, and WISPr NextURL.
 - Run deep diagnostics automatically when no portal is found.
-- Wait for DHCP before probing, and relaunch the macOS captive flow after repairing a proven proxy conflict.
+- Wait for DHCP before probing, and relaunch the macOS captive flow after the single automatic repair attempt.
 - Back up network settings before `--repair`; keep `--restore` working.
+- Treat repair as a transaction: wait for authentication after opening one portal, then automatically restore the saved proxy and DNS state. Also restore on timeout, network change, or interrupted waiting unless explicitly disabled.
 - Never write raw Wi-Fi names or URL query values to the shareable log.
 - Raw response evidence must remain outside the repository and user-readable only.
+- Keep the default terminal experience concise and task-oriented; write technical detail to the log and expose it with `--verbose`.
 
 ## Verification
 

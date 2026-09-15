@@ -32,6 +32,9 @@ source "$ROOT/bin/wifi-fix"
 cat >"$TMP_ROOT/javascript.html" <<'EOF'
 <script>self.location.href='http://portal.example/entrance?token=abc&room=42'</script>
 EOF
+cat >"$TMP_ROOT/javascript-concat.html" <<'EOF'
+<script>location.replace("https://portal.example/jump.php?lang=" + currentLang + "&r=token123");</script>
+EOF
 cat >"$TMP_ROOT/wisp.xml" <<'EOF'
 <WISPAccessGatewayParam><Redirect><NextURL>http://portal.example/login?token=abc&amp;step=1</NextURL></Redirect></WISPAccessGatewayParam>
 EOF
@@ -44,6 +47,7 @@ Refresh: 0; url="http://portal.example/header?token=abc"
 EOF
 
 assert_equal "javascript|http://portal.example/entrance?token=abc&room=42" "$(extract_body_portal "$TMP_ROOT/javascript.html")" "JavaScript redirect"
+assert_equal "javascript-concat|https://portal.example/jump.php?lang=en-US&r=token123" "$(extract_body_portal "$TMP_ROOT/javascript-concat.html")" "concatenated JavaScript redirect"
 assert_equal "wisp-nexturl|http://portal.example/login?token=abc&step=1" "$(extract_body_portal "$TMP_ROOT/wisp.xml")" "WISP NextURL"
 assert_equal "meta-refresh|http://portal.example/start?token=abc" "$(extract_body_portal "$TMP_ROOT/meta.html")" "Meta refresh"
 assert_equal "http-refresh|http://portal.example/header?token=abc" "$(extract_header_portal "$TMP_ROOT/headers.txt")" "HTTP Refresh"
@@ -60,6 +64,34 @@ if captive_agent_log_has_proxy_conflict 'direct request timed out'; then
   fail "ordinary timeout should not be classified as a captive-agent proxy conflict"
 fi
 
+AUTO_REPAIR_ALLOWED=1
+DO_REPAIR=0
+DO_OPEN=1
+INTERNET_ALREADY_OPEN=0
+PORTAL_URL=""
+assert_equal "read-only-path-unresolved" "$(auto_repair_reason)" "unresolved default path should auto-repair"
+
+PORTAL_URL="https://portal.example/login"
+system_proxy_enabled() { return 0; }
+custom_dns_configured() { return 1; }
+assert_equal "portal-found-system-proxy-enabled" "$(auto_repair_reason)" "system proxy should auto-repair before opening portal"
+
+system_proxy_enabled() { return 1; }
+custom_dns_configured() { return 0; }
+assert_equal "portal-found-custom-dns" "$(auto_repair_reason)" "custom DNS should auto-repair before opening portal"
+
+custom_dns_configured() { return 1; }
+if auto_repair_reason >/dev/null; then
+  fail "clean portal path should not auto-repair"
+fi
+
+PORTAL_URL=""
+AUTO_REPAIR_ALLOWED=0
+if auto_repair_reason >/dev/null; then
+  fail "--no-auto-repair state should prevent automatic repair"
+fi
+AUTO_REPAIR_ALLOWED=1
+
 current_router() { print -- "192.0.2.1"; }
 CUSTOM_URLS=("http://custom.example/check" "http://198.51.100.1/")
 urls="$(probe_urls)"
@@ -73,6 +105,24 @@ DO_OPEN=0
 ensure_paths
 launch_captive_assistant >/dev/null || fail "no-open captive assistant path should not fail"
 assert_equal "0" "$CAPTIVE_ASSISTANT_LAUNCHED" "no-open captive assistant state"
+
+AUTH_WAIT_SECONDS=0
+REPAIR_PERFORMED=1
+RESTORE_COMPLETED=0
+INTERNET_ALREADY_OPEN=1
+AUTO_RESTORE_ALLOWED=1
+restore_network() { RESTORE_COMPLETED=1; }
+wait_for_login_and_restore
+assert_equal "1" "$RESTORE_COMPLETED" "successful repaired session should auto-restore"
+
+RESTORE_COMPLETED=0
+INTERNET_ALREADY_OPEN=0
+OPEN_TARGET_LAUNCHED=1
+CAPTIVE_ASSISTANT_LAUNCHED=0
+AUTH_WAIT_SECONDS=0
+direct_internet_open() { return 1; }
+wait_for_login_and_restore
+assert_equal "1" "$RESTORE_COMPLETED" "timed-out repaired session should auto-restore"
 
 WIFI_FIX_INSTALL_DIR="$TMP_ROOT/install/bin" \
 WIFI_FIX_DATA_DIR="$TMP_ROOT/install/data" \
