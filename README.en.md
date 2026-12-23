@@ -1,31 +1,54 @@
 # Wi-Fi Fix for macOS
 
-Connected to public Wi-Fi but missing the sign-in page? Wi-Fi Fix looks for the portal advertised by the network, opens at most one login window and verifies Internet access over Wi-Fi. It does not bypass authentication, fees or usage terms.
+Connected to hotel, airport or café Wi-Fi but missing the sign-in page? Wi-Fi Fix finds the network’s login URL, opens at most one sign-in window and checks Internet access after you sign in.
 
-[中文](README.md) · [Privacy](SECURITY.md) · [License](LICENSE)
+[中文](README.md) · [Agent API](docs/agent-api.md) · [Privacy](SECURITY.md) · [License](LICENSE)
 
-**Beta, macOS 14+.** Both the standalone command and menu bar app use system WebKit. No Python or additional browser is required. Never bypass a certificate warning.
+## Download v2.0.0-beta.1
+
+**macOS 14 or later on Apple Silicon.** Choose one package. Both use system WebKit and need no extra browser, Python or developer tools. These downloads do not support Intel Macs or Windows.
+
+| Download | Use it for | Extracts to |
+| --- | --- | --- |
+| [Menu bar app · GUI ZIP](https://github.com/wangjialiang678/wifi-fix/releases/download/v2.0.0-beta.1/Wi-Fi-Fix-2.0.0-beta.1-gui-macOS-arm64.zip) | Click to check and see live progress | `Wi-Fi Fix.app` |
+| [Single executable · CLI ZIP](https://github.com/wangjialiang678/wifi-fix/releases/download/v2.0.0-beta.1/Wi-Fi-Fix-2.0.0-beta.1-cli-macOS-arm64.zip) | Terminal, scripts and AI agents | `wifi-fix` |
+
+[Release notes](https://github.com/wangjialiang678/wifi-fix/releases/tag/v2.0.0-beta.1) · [SHA-256 checksums](https://github.com/wangjialiang678/wifi-fix/releases/download/v2.0.0-beta.1/SHA256SUMS)
+
+Download and test before traveling. Both beta builds are ad hoc signed and have not been notarized by Apple. macOS may block the first launch. Check the source and review [Apple’s guidance](https://support.apple.com/en-us/102445). To verify a ZIP, run `shasum -a 256 filename.zip` and compare the result with the checksums above.
+
+## Menu bar app
+
+1. Extract the GUI ZIP, move `Wi-Fi Fix.app` to Applications and open it. The interface is in Chinese.
+2. Connect to Wi-Fi and select **开始检查** (Start check) from the menu bar. If already online, the check ends without opening a page.
+3. Verify the site and sign in. The floating panel shows the current step, elapsed time and result. Hide it without stopping the check, then reopen it from the menu.
+4. Expand **本次运行详情** for progress history or open **本次日志** for the current log. Choose **仅诊断** for diagnostics without opening a page.
+
+A compatible MacSleep host provides these actions under **网络工具** while it is running. Quitting the host restores the standalone icon.
 
 ## Standalone CLI
 
-Extract the matching macOS archive and run `./wifi-fix` in Terminal. No app installation is required. Use `./wifi-fix --diagnose` for diagnostics only or `./wifi-fix --events-json --diagnose` for machine-readable events. Keep Terminal open during sign-in. Local beta builds are ad hoc signed and not notarized.
+Extract the CLI ZIP and open Terminal in the folder containing `wifi-fix`. No app installation is required. Keep Terminal open while signing in. The default wait is about 180 seconds.
 
-With Apple command line developer tools installed, run `make cli` to build `build/cli/wifi-fix`. Copy just that executable. It contains the shared zsh logic, snapshot parser and native WebKit transport. Inspect the embedded script using `./wifi-fix --print-script`. Run `make test-cli` for offline standalone checks.
+```sh
+./wifi-fix                # Find the portal, open it and check Internet access
+./wifi-fix --diagnose     # Run diagnostics without opening a page
+./wifi-fix --verbose      # Show technical details during a check
+./wifi-fix --help         # List options
+```
 
-## Menu bar
+If the executable bit is missing, verify the download first and run `chmod +x ./wifi-fix`. In normal mode exit code `0` means verified, `2` means unconfirmed and `1` means an error or a busy session. In diagnostic mode exit code `0` only means diagnostics completed.
 
-With the Xcode command line tools installed, run `make app` and open `build/Wi-Fi Fix.app`. The [build guide](apps/macos/README.md) covers offline packaging. Local builds are ad hoc signed and not notarized. The current interface is in Chinese.
+For automation, run `./wifi-fix --events-json --diagnose` for newline-delimited JSON. Inspect the embedded script with `./wifi-fix --print-script`. See the [Agent API](docs/agent-api.md).
 
-Select **开始检查** to check the connection or **仅诊断** for diagnostics without opening a page. Hiding the progress window keeps the session running. A compatible MacSleep host can provide the menu instead. Quitting the host restores the standalone icon.
+## Network settings and privacy
 
-## Other CLI options
+Ordinary checks and diagnostics leave system settings unchanged. TUN, VPN or network policies can affect connectivity. The tool cannot bypass sign-in, fees or usage terms. Stop at certificate warnings. Advanced `--repair` requires administrator access, changes settings and can interrupt connectivity. Use `--restore` to retry a failed restore.
 
-After installing the app, run `./install.sh --app` to link its built-in CLI. See [Agent API](docs/agent-api.md). The alternative source-only CLI needs Python 3.9+ and a Chromium browser. Keep all three source files in bin together. Run `./bin/wifi-fix` from this directory or install with `./install.sh` and run `wifi-fix`. Leave the terminal open while signing in. The default wait is about 180 seconds. In normal mode exit 0 means verified, 2 means unconfirmed, and 1 means an error or a busy session. For `--diagnose`, a successful exit only means diagnostics completed.
+Review **复制摘要** (Copy summary) before sharing. Keep logs, responses, snapshots and sign-in links private. Restore pending settings before removing the command or quitting and removing the app. Logs and backups are retained separately.
 
-Ordinary checks do not change system settings. Advanced `--repair` requires administrator access, can interrupt connectivity and normally restores the saved settings after the session. Use `--restore` to retry a failed restore. A successful write does not guarantee that the system selected the restored proxy.
+## Build from source
 
-## Privacy and removal
+With Apple command line developer tools installed, run `make cli` or `make app` at the repository root. The output is `build/cli/wifi-fix` or `build/Wi-Fi Fix.app`. Run `make test-cli` for standalone checks and `make all` for offline regression tests with Python 3 and OpenSSL. See the [build guide](apps/macos/README.md).
 
-Use **复制摘要** to preview a summary in a local editor before sharing. Keep logs, responses, snapshots, and sign-in links private. See [SECURITY.md](SECURITY.md). Restore any pending changes before removing the app. Quit the app and move it to Trash. Move the three installed CLI files out of ~/.local/bin if no longer needed. Logs and backups are retained separately.
-
-Run `make all` for offline tests. Windows is not currently supported.
+If the app is installed, `./install.sh --app` links its internal command into `~/.local/bin`. Running the unbuilt `./bin/wifi-fix` script or using `./install.sh` without flags uses the compatibility backend, which needs Python 3.9+ and a Chromium browser.

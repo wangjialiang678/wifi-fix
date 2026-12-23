@@ -1,6 +1,6 @@
 # 版本记录
 
-## 2.0.0-beta.1 · 准备中
+## [2.0.0-beta.1](https://github.com/wangjialiang678/wifi-fix/releases/tag/v2.0.0-beta.1) · 预发布
 
 - 新增单文件命令 `wifi-fix`，无需安装应用、Python 或 Chrome，可通过 `--print-script` 检查内嵌脚本。
 - 原生 Swift 通道和系统 WebKit 认证窗口，应用包无需 Python 或第三方浏览器。保留源码脚本的原有后端。

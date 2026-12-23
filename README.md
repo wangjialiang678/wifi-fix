@@ -1,65 +1,66 @@
 # Wi-Fi Fix
 
-连上酒店、机场或咖啡店 Wi-Fi，却没有弹出登录页？Wi-Fi Fix 会查找网络提供的认证入口，最多打开一个认证窗口，并检查 Wi-Fi 是否真的可以上网。
+连上酒店、机场或咖啡店的 Wi-Fi，却没弹出登录页？Wi-Fi Fix 会查找网络提供的登录入口，最多打开一个认证窗口，并在登录后检查 Wi-Fi 是否已经联网。
 
-[English](README.en.md) · [使用与排障](docs/direct-guide.md) · [设计与兼容性](docs/lessons-learned.md) · [版本记录](CHANGELOG.md) · [验证清单](docs/verification.md)
+[English](README.en.md) · [使用与排障](docs/direct-guide.md) · [Agent 接口](docs/agent-api.md) · [版本记录](CHANGELOG.md)
 
-**单文件命令和菜单栏应用均适用 macOS 14+ · 测试版**。普通检查不需要管理员权限，保留现有系统代理、DNS、路由和浏览器配置。它不能绕过登录、付费或使用条款，也无法保证所有 VPN 和认证系统都兼容。
+## 下载 v2.0.0-beta.1
 
-## 出发前准备
+**macOS 14 或更高版本 · Apple Silicon（M 系列芯片）**。两个版本任选一个即可，都使用系统 WebKit，无需另装 Python、Chrome 或开发工具。当前下载包不适用于 Intel Mac 或 Windows。
 
-单文件命令和应用都用系统 WebKit 打开认证页。任选其一即可，无需另装 Python、Chrome 或开发工具。遇到证书警告请停止并核对网络。
+| 下载 | 适合谁 | 解压后 |
+| --- | --- | --- |
+| [菜单栏应用 GUI · ZIP](https://github.com/wangjialiang678/wifi-fix/releases/download/v2.0.0-beta.1/Wi-Fi-Fix-2.0.0-beta.1-gui-macOS-arm64.zip) | 希望点击操作、查看实时进度 | `Wi-Fi Fix.app` |
+| [单文件命令行 CLI · ZIP](https://github.com/wangjialiang678/wifi-fix/releases/download/v2.0.0-beta.1/Wi-Fi-Fix-2.0.0-beta.1-cli-macOS-arm64.zip) | 使用终端、脚本或 AI Agent | `wifi-fix` |
 
-### 只用命令行
+[发布说明](https://github.com/wangjialiang678/wifi-fix/releases/tag/v2.0.0-beta.1) · [SHA-256 校验和](https://github.com/wangjialiang678/wifi-fix/releases/download/v2.0.0-beta.1/SHA256SUMS)
 
-拿到与 Mac 架构匹配的单文件版后，在终端进入解压目录。文件名是 `wifi-fix`，可放在任意目录，无需安装 App。用终端直接执行，无需加 `sh` 或 `python`。
+建议出发前下载并试开。两个测试包均为临时签名，尚未通过 Apple 公证，macOS 可能阻止首次运行。请核对来源，遇到系统警告时参阅 [Apple 安全打开应用指南](https://support.apple.com/zh-cn/102445)。如需校验，在下载目录运行 `shasum -a 256 文件名.zip`，将结果与上面的校验和比对。
 
-```sh
-./wifi-fix --version
-./wifi-fix             # 查找并打开认证页，完成登录前保留终端
-./wifi-fix --diagnose  # 可选，仅诊断
-```
+## 用菜单栏应用
 
-ZIP 保留可执行权限。若直接下载的文件缺少执行权限，先核对来源与校验和，再执行 `chmod +x ./wifi-fix`。当前本地测试包使用临时签名，未获 Apple 公证，其他 Mac 可能阻止启动。
+1. 解压 GUI 包，将 `Wi-Fi Fix.app` 拖进“应用程序”文件夹并打开。
+2. 连接目标 Wi-Fi，点击菜单栏的 Wi-Fi Fix 图标，选择 **开始检查**。如果已经联网，检查会直接结束。
+3. 在弹出的认证页核对网址并完成登录。浮窗会显示当前步骤、耗时和最终结果。收起浮窗后任务继续，点击菜单可以回看。
+4. 遇到问题可展开 **本次运行详情** 或查看 **本次日志**。选择 **仅诊断** 会检查网络，但不会打开认证页。
 
-开发者可在仓库根目录运行 `make cli` 生成 `build/cli/wifi-fix`，需要 Apple 命令行开发工具。只复制这个文件即可。它内嵌同一份 zsh 脚本、快照读取器和原生网络通道。用 `./wifi-fix --print-script` 查看内嵌脚本，用 `./wifi-fix --events-json --diagnose` 接入 Agent。详见 [Agent 接口与二次开发](docs/agent-api.md)。
+如果正在运行支持集成的 MacSleep，入口会合并到它的“网络工具”菜单。选择 **打开 Wi-Fi Fix…** 查看浮窗，或选择 **Wi-Fi Fix（酒店认证）** 直接检查。退出 MacSleep 后恢复独立图标。
 
-### 菜单栏应用
+## 用单文件命令行
 
-将已构建的 `Wi-Fi Fix.app` 放进 `~/Applications` 或 `/Applications` 并打开。点击 **开始检查**，在弹出的网页完成认证。收起进度窗后检查继续，点菜单可回看。只想排查时选 **仅诊断**。兼容的 MacSleep 运行时会接管菜单入口，退出后恢复独立图标。
-
-当前源码支持本地构建，需先安装 Xcode 命令行工具。原生应用不包含 Python。详细步骤见[构建说明](apps/macos/README.md)。本地临时签名构建未获 Apple 公证。
-
-```sh
-make app
-open "build/Wi-Fi Fix.app"
-```
-
-### 其他命令行方式
-
-安装应用后，可在仓库根目录运行 `./install.sh --app` 将命令链接到应用。也可直接调用应用内命令，无需安装开发依赖。详见 [Agent 接口与二次开发](docs/agent-api.md)。
-
-如需直接运行未构建的源码脚本，请准备 Python 3.9+ 和 Chrome、Chromium、Brave 或 Edge。缺少浏览器时会尝试系统认证助手，无法保证使用独立通道。
+解压 CLI 包，在终端进入 `wifi-fix` 所在目录。它是独立可执行文件，无需安装 App。保持终端打开，按认证页提示操作，默认等待约 180 秒。
 
 ```sh
-./bin/wifi-fix
-# 可选，安装到 ~/.local/bin
-./install.sh
-wifi-fix --diagnose
+./wifi-fix                 # 查找入口、打开认证页并验证联网
+./wifi-fix --diagnose      # 仅诊断，不打开网页
+./wifi-fix --verbose       # 检查时显示详细过程
+./wifi-fix --help          # 查看全部选项
 ```
 
-默认等待认证约 180 秒。不要提前关闭认证窗口或退出终端。已联网时不会打开新网页。普通检查退出码 0 表示确认联网，2 表示未确认，1 表示执行出错或已有任务。诊断退出码 0 只表示诊断完成。
+如文件缺少执行权限，核对来源和校验和后运行 `chmod +x ./wifi-fix`。普通检查退出码 `0` 表示已确认联网，`2` 表示未确认，`1` 表示执行出错或已有任务。仅诊断退出码 `0` 表示诊断完成，联网状态需另看结果。
 
-高级修复会修改系统网络配置并可能暂时断网，仅在明确需要时通过终端执行。先阅读[修复与还原说明](docs/direct-guide.md#高级修复)。
+用于自动化时，运行 `./wifi-fix --events-json --diagnose` 获取逐行 JSON 事件。单文件版还支持 `./wifi-fix --print-script` 查看内嵌脚本。详见 [Agent 接口与二次开发](docs/agent-api.md)。
 
-## 隐私与反馈
+## 网络与隐私
 
-请在进度窗选择 **复制摘要**，核对内容后再分享。完整日志仍可能包含 IP、主机名、DNS 和代理信息。不要公开运行日志、原始响应、快照或带参数的认证地址。详见[隐私与报告问题](SECURITY.md)。
+- 普通检查和仅诊断无需管理员权限，保留现有代理、DNS 和路由。部分 TUN、VPN 或企业网络策略可能影响认证。参阅[兼容性说明](docs/lessons-learned.md)和[验证清单](docs/verification.md)。
+- Wi-Fi Fix 无法绕过登录、付费或使用条款。遇到网页证书警告请停止操作，向网络提供方核实。
+- 仅在明确需要时使用命令行 `--repair`。它会修改网络配置并可能短暂断网，先阅读[修复与还原说明](docs/direct-guide.md#高级修复)。
+- 反馈问题时，请先核对浮窗中的 **复制摘要**。完整日志可能含 IP、域名、DNS 和代理信息。不要上传日志、原始响应、快照或登录链接。参阅[隐私与反馈](SECURITY.md)。
 
-## 卸载和开发
+## 从源码构建
 
-单文件版只需移走该文件。菜单栏版退出应用后把 App 移入废纸篓。通过安装脚本安装的用户可将安装目录内的 `wifi-fix`、`wifi_transport.py`、`wifi_snapshot.zsh` 移到备份目录。移除前若有未还原的网络设置，请先完成还原。日志与备份独立保存。
+在装有 Apple 命令行开发工具的 Mac 上，于仓库根目录运行以下命令。
 
-`make test-cli` 构建并在临时目录验证独立命令。`make all` 运行语法检查、离线测试和界面状态回放，需要 Swift、Python 和 OpenSSL，测试只使用本地回环服务。`make check-darwin` 验证真实网卡绑定与子进程清理，不向上游发请求。另可运行 `make test-portal` 做本地 WebKit 窗口测试。
+```sh
+make cli        # build/cli/wifi-fix
+make app        # build/Wi-Fi Fix.app
+make test-cli   # 单文件独立运行检查
+make all        # 离线回归，另需 Python 3 和 OpenSSL
+```
 
-[MIT](LICENSE)
+已安装 GUI 的用户也可在仓库根目录运行 `./install.sh --app`，把应用内命令链接到 `~/.local/bin`。直接运行未构建的 `./bin/wifi-fix` 或用 `./install.sh` 安装源码脚本时，兼容后端需要 Python 3.9+ 和 Chromium 系浏览器。详见[构建说明](apps/macos/README.md)。
+
+卸载前如有未还原的网络设置，请先完成还原。单文件版只需移走可执行文件。菜单栏版请先退出，再将应用移到废纸篓。若另装了命令或软链接，请一并移走。日志与配置备份会单独保留。
+
+[MIT License](LICENSE)
