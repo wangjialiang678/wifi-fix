@@ -6,10 +6,12 @@
 
 ## Canonical files
 
-- Runtime: `bin/wifi-fix`
+- Runtime: `bin/wifi-fix`, `bin/wifi_transport.py`, `bin/wifi_snapshot.zsh`
+- Swift transport and ephemeral WebKit portal: `native/` (macOS 14+). Standalone source CLI uses Python/Chromium.
+- Menu bar application: `apps/macos/`
 - Installer: `install.sh`
 - Tests: `tests/test.sh`
-- Full incident history and design rationale: `docs/lessons-learned.md`
+- Anonymized design rationale: `docs/lessons-learned.md`
 - Direct operating and diagnosis guide: `docs/direct-guide.md`
 
 ## Required behavior
@@ -32,6 +34,14 @@ Run:
 
 ```bash
 zsh tests/test.sh
+make all
+make app
 ```
 
 For a real-network check, use `wifi-fix --diagnose`; it does not open a browser or modify settings. Never use `--repair` during testing without explicitly intending to change the current Mac's network settings.
+
+## Continuity and privacy
+
+- If a local companion archive `../wifi-fix-private/README.md` exists, read its index and current handoff before changing behavior. It is optional. A clean checkout must build and test without it.
+- After a new incident, failed approach, decision or field check, append a dated note to that archive and update its handoff. Record the active version and entry point, proxy and TUN modes separately, observed stages, evidence references, uncertain causes, change, test counts and remaining risks. Do not copy secrets, raw responses or chat transcripts into Git.
+- Publish reusable lessons as anonymized rules and synthetic tests only. Keep the app, CLI, and optional host on one event protocol. Do not infer verified Internet access from a launched window, a loaded page or a diagnostic exit code.

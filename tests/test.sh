@@ -9,7 +9,17 @@ archive_test_data() {
   mkdir -p "$ARCHIVE_ROOT"
   mv "$TMP_ROOT" "$ARCHIVE_ROOT/$(date '+%Y%m%d-%H%M%S')-$$" 2>/dev/null || true
 }
-trap archive_test_data EXIT
+
+TEST_CHILD_PIDS=()
+cleanup_test_children() {
+  local pid
+  for pid in "${TEST_CHILD_PIDS[@]}"; do
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+  TEST_CHILD_PIDS=()
+}
+trap 'cleanup_test_children; archive_test_data' EXIT
 
 fail() {
   print -u2 -- "FAIL: $*"
@@ -31,6 +41,9 @@ export WIFI_FIX_NO_MAIN=1
 export WIFI_FIX_LOG_ROOT="$TMP_ROOT/logs"
 export WIFI_FIX_STATE_DIR="$TMP_ROOT/state"
 source "$ROOT/bin/wifi-fix"
+functions -c wait_for_network wait_for_network_for_event_tests
+functions -c quick_detect quick_detect_for_event_tests
+functions -c sudo_run sudo_run_for_failure_tests
 
 cat >"$TMP_ROOT/javascript.html" <<'EOF'
 <script>self.location.href='http://portal.example/entrance?token=abc&room=42'</script>
@@ -54,9 +67,11 @@ assert_equal "javascript-concat|https://portal.example/jump.php?lang=en-US&r=tok
 assert_equal "wisp-nexturl|http://portal.example/login?token=abc&step=1" "$(extract_body_portal "$TMP_ROOT/wisp.xml")" "WISP NextURL"
 assert_equal "meta-refresh|http://portal.example/start?token=abc" "$(extract_body_portal "$TMP_ROOT/meta.html")" "Meta refresh"
 assert_equal "http-refresh|http://portal.example/header?token=abc" "$(extract_header_portal "$TMP_ROOT/headers.txt")" "HTTP Refresh"
-assert_equal "http://portal.example/login?<redacted>" "$(redact_url 'http://portal.example/login?token=abc&step=1')" "URL redaction"
-assert_equal "https://portal.test/login?<redacted>" "$(redact_url 'https://portal.test/login?ticket=abc&=sensitive')" "empty-name query redaction"
-assert_equal "https://portal.test/login#<redacted>" "$(redact_url 'https://portal.test/login#secret-fragment')" "fragment redaction"
+assert_equal "http://portal.example/<redacted>?<redacted>" "$(redact_url 'http://portal.example/login?token=abc&step=1')" "URL path and query redaction"
+assert_equal "https://portal.test/<redacted>?<redacted>" "$(redact_url 'https://portal.test/login?ticket=abc&=sensitive')" "empty-name query and path redaction"
+assert_equal "https://portal.test/<redacted>#<redacted>" "$(redact_url 'https://portal.test/login#secret-fragment')" "fragment and path redaction"
+assert_equal "https://portal.test/<redacted>?<redacted>#<redacted>" "$(redact_url 'https://portal.test/session-abc123?ticket=private#state-xyz')" "dynamic path, query, and fragment redaction"
+assert_equal "https://portal.test/?<redacted>#<redacted>" "$(redact_url 'https://portal.test/?ticket=private#state-xyz')" "root path preservation"
 
 is_usable_portal_url "http://portal.example/login" || fail "portal URL should be accepted"
 if is_usable_portal_url "http://captive.apple.com/hotspot-detect.html"; then
@@ -204,7 +219,13 @@ urls="$(probe_urls)"
 [[ "$urls" == *"http://custom.example/check"* ]] || fail "first custom URL missing"
 [[ "$urls" == *"http://198.51.100.1/"* ]] || fail "second custom URL missing"
 
-command_output() { print -- '  SSID : <redacted>'; }
+command_output() {
+  if [[ "${1:-}" == ipconfig && "${2:-}" == getpacket ]]; then
+    "$@" 2>/dev/null || true
+  else
+    print -- '  SSID : <redacted>'
+  fi
+}
 assert_equal "unavailable" "$(current_ssid)" "redacted SSID handling"
 status_message "test-status" "页面加载出错"
 grep -F "USER_STATUS code=test-status message=页面加载出错" "$RUN_LOG" >/dev/null || fail "terminal message should be preserved in the log"
@@ -275,14 +296,38 @@ check_platform() { :; }
 detect_wifi() { WIFI_SERVICE="Wi-Fi"; WIFI_DEVICE="en0"; }
 wait_for_network() { return 0; }
 network_fingerprint() { print -- "test-network-fingerprint"; }
-log_snapshot() { log "INFO" "TEST network-snapshot=mocked"; }
+log_snapshot() {
+  log "INFO" "TEST network-snapshot=mocked scenario=${TEST_DEFAULT_SCENARIO:-system-proxy-non-tun}"
+  networksetup -getwebproxy "$WIFI_SERVICE" >/dev/null
+  networksetup -getsecurewebproxy "$WIFI_SERVICE" >/dev/null
+  networksetup -getsocksfirewallproxy "$WIFI_SERVICE" >/dev/null
+  networksetup -getautoproxyurl "$WIFI_SERVICE" >/dev/null
+  networksetup -getproxyautodiscovery "$WIFI_SERVICE" >/dev/null
+  ifconfig >/dev/null
+  if [[ "${TEST_DEFAULT_SCENARIO:-system-proxy-non-tun}" == tun-fake-ip ]]; then
+    [[ "$(dhcp_option domain_name_server)" == "198.18.0.1" ]] || fail "TUN fixture must expose a Fake-IP DNS resolver"
+    [[ "$(ifconfig)" == *"utun4:"* ]] || fail "TUN fixture must expose an utun interface"
+  elif [[ "${TEST_DEFAULT_SCENARIO:-system-proxy-non-tun}" == pac ]]; then
+    [[ "$(networksetup -getautoproxyurl "$WIFI_SERVICE")" == *"Enabled: Yes"* ]] || fail "PAC fixture must expose an enabled system PAC"
+  fi
+}
 find_isolation_browser() {
   [[ "$TEST_ISOLATION_BROWSER_AVAILABLE" -eq 1 ]] || return 1
   print -- "$TMP_ROOT/mock-chromium"
 }
 open() { TEST_SYSTEM_OPEN_URLS+=("$*"); return 0; }
-sudo() { TEST_SUDO_CALLS+=("$*"); return 0; }
+sudo() {
+  TEST_SUDO_CALLS+=("$*")
+  if [[ "${TEST_FAIL_RESTORE_WRITES:-0}" == 1 && "${1:-}" == networksetup && "${2:-}" == -set* ]]; then
+    return 1
+  fi
+  return 0
+}
 sudo_run() {
+  if [[ "${TEST_USE_PRODUCTION_SUDO_RUN:-0}" == 1 ]]; then
+    sudo_run_for_failure_tests "$@"
+    return $?
+  fi
   local description="$1"
   shift
   TEST_SUDO_RUN_ACTIONS+=("$description|$*")
@@ -290,14 +335,58 @@ sudo_run() {
 }
 networksetup() {
   case "${1:-}" in
-    -getwebproxy) print -- "Enabled: Yes" ;;
-    -getdnsservers) print -- "192.0.2.53" ;;
+    -getwebproxy)
+      if [[ "${TEST_DEFAULT_SCENARIO:-system-proxy-non-tun}" == system-proxy-non-tun ]]; then
+        print -- "Enabled: Yes"
+      else
+        print -- "Enabled: No"
+      fi
+      ;;
+    -getsecurewebproxy)
+      if [[ "${TEST_DEFAULT_SCENARIO:-system-proxy-non-tun}" == system-proxy-non-tun ]]; then
+        print -- "Enabled: Yes"
+      else
+        print -- "Enabled: No"
+      fi
+      ;;
+    -getsocksfirewallproxy)
+      if [[ "${TEST_DEFAULT_SCENARIO:-system-proxy-non-tun}" == system-proxy-non-tun ]]; then
+        print -- "Enabled: Yes"
+      else
+        print -- "Enabled: No"
+      fi
+      ;;
+    -getautoproxyurl)
+      if [[ "${TEST_DEFAULT_SCENARIO:-system-proxy-non-tun}" == pac ]]; then
+        print -- "Enabled: Yes\nURL: http://pac.fixture.example/proxy.pac"
+      else
+        print -- "Enabled: No\nURL: (null)"
+      fi
+      ;;
+    -getproxyautodiscovery) print -- "Auto Proxy Discovery: Off" ;;
+    -getdnsservers)
+      if [[ "${TEST_DEFAULT_SCENARIO:-system-proxy-non-tun}" == tun-fake-ip ]]; then
+        print -- "198.18.0.1"
+      else
+        print -- "192.0.2.53"
+      fi
+      ;;
     -set*) TEST_NETWORKSETUP_CALLS+=("$*") ;;
     *) TEST_NETWORKSETUP_CALLS+=("$*") ;;
   esac
   return 0
 }
-ipconfig() { TEST_IPCONFIG_CALLS+=("$*"); return 0; }
+ipconfig() {
+  TEST_IPCONFIG_CALLS+=("$*")
+  if [[ "${1:-}" == getpacket && "${TEST_DEFAULT_SCENARIO:-system-proxy-non-tun}" == tun-fake-ip ]]; then
+    print -- "domain_name_server (ip_mult): {198.18.0.1}"
+  fi
+  return 0
+}
+ifconfig() {
+  print -- "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST>"
+  [[ "${TEST_DEFAULT_SCENARIO:-system-proxy-non-tun}" == tun-fake-ip ]] && print -- "utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST>"
+}
 scutil() { TEST_SCUTIL_CALLS+=("${1:-}"); return 1; }
 
 # Run the production transport lifecycle against a local mock child only.
@@ -457,6 +546,7 @@ transport_command() {
   TEST_TRANSPORT_COMMANDS+=("$browser|$url")
   OPEN_TARGET_LAUNCHED=1
   BROWSER_STATE="$TEST_BROWSER_STATE"
+  status_message "window-started" "fixture window status"
   return 0
 }
 wait_for_access() {
@@ -635,6 +725,35 @@ fi
 assert_equal "" "$PORTAL_URL" "failed connection should not set a portal"
 assert_equal "0" "$INTERNET_ALREADY_OPEN" "failed connection should not report internet access"
 
+# Curl must ignore all caller-provided proxy environment variables. Keep the
+# values deliberately sensitive so the fixture also checks that they never
+# enter the shareable log.
+export HTTP_PROXY="http://proxy-user:proxy-pass@198.51.100.21:8080"
+export HTTPS_PROXY="https://proxy-user:proxy-pass@198.51.100.22:8443"
+export ALL_PROXY="socks5://proxy-user:proxy-pass@198.51.100.23:1080"
+export SOCKS_PROXY="socks5://proxy-user:proxy-pass@198.51.100.24:1080"
+export http_proxy="http://lower-user:lower-pass@198.51.100.25:8080"
+export https_proxy="https://lower-user:lower-pass@198.51.100.26:8443"
+export all_proxy="socks5://lower-user:lower-pass@198.51.100.27:1080"
+export socks_proxy="socks5://lower-user:lower-pass@198.51.100.28:1080"
+: >"$TEST_CURL_ARGS_FILE"
+TEST_CURL_MODE="domain-302"
+PORTAL_URL=""
+if ! probe_one "http://captive-probe.example/environment"; then
+  fail "proxy environment variables must not block the fixture probe"
+fi
+awk -v expected="$expected_proxy" '
+  $0 == "--proxy" && getline && $0 == expected { proxy=1 }
+  $0 == "--noproxy" && getline && $0 == "" { no_proxy=1 }
+  END { exit !(proxy && no_proxy) }
+' "$TEST_CURL_ARGS_FILE" || fail "environment proxies must be bypassed in favor of the per-run Wi-Fi transport"
+for proxy_secret in "proxy-user" "proxy-pass" "lower-user" "lower-pass" "198.51.100.21" "198.51.100.28"; do
+  if grep -F "$proxy_secret" "$RUN_LOG" >/dev/null; then
+    fail "proxy environment values must not enter the shareable log"
+  fi
+done
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY SOCKS_PROXY http_proxy https_proxy all_proxy socks_proxy
+
 # A missing/unsafe transport disables probing instead of falling back to curl.
 : >"$TEST_CURL_ARGS_FILE"
 TRANSPORT_PORT=""
@@ -789,6 +908,100 @@ for command_call in "${TEST_SCUTIL_CALLS[@]}"; do
 done
 assert_equal "0" "${#TEST_SUDO_CALLS[@]}" "default auth must not request administrator access"
 
+# System proxies on a physical interface, TUN Fake-IP DNS, and PAC settings
+# must all remain read-only in the default flow. Each case uses only network
+# command fixtures; the production repair function is a spy here.
+for TEST_DEFAULT_SCENARIO in system-proxy-non-tun tun-fake-ip pac; do
+  TEST_TRANSPORT_COMMANDS=()
+  TEST_TRANSPORT_START_CALLS=0
+  TEST_TRANSPORT_STOP_CALLS=0
+  TEST_WAIT_FOR_ACCESS_CALLS=0
+  TEST_REPAIR_CALLS=0
+  TEST_SUDO_RUN_ACTIONS=()
+  TEST_NETWORKSETUP_CALLS=()
+  TEST_IPCONFIG_CALLS=()
+  TEST_SCUTIL_CALLS=()
+  TEST_SUDO_CALLS=()
+  TEST_SYSTEM_OPEN_URLS=()
+  TEST_TRANSPORT_START_MODE="ready"
+  TEST_BROWSER_STATE="loaded"
+  TEST_ACCESS_STATE="verified"
+  TEST_QUICK_DETECT_MODE="portal"
+  reset_main_state
+  if main >"$TMP_ROOT/main-default-$TEST_DEFAULT_SCENARIO.stdout"; then
+    MAIN_STATUS=0
+  else
+    MAIN_STATUS=$?
+  fi
+  assert_equal "0" "$MAIN_STATUS" "default $TEST_DEFAULT_SCENARIO exit status"
+  assert_equal "0" "$TEST_REPAIR_CALLS" "default $TEST_DEFAULT_SCENARIO must not repair"
+  assert_equal "0" "${#TEST_SUDO_RUN_ACTIONS[@]}" "default $TEST_DEFAULT_SCENARIO must not issue privileged writes"
+  assert_equal "1" "${#TEST_TRANSPORT_COMMANDS[@]}" "default $TEST_DEFAULT_SCENARIO keeps one isolated page"
+  assert_equal "0" "${#TEST_SYSTEM_OPEN_URLS[@]}" "default $TEST_DEFAULT_SCENARIO does not use system browser"
+  for command_call in "${TEST_NETWORKSETUP_CALLS[@]}"; do
+    [[ "$command_call" != -set* ]] || fail "default $TEST_DEFAULT_SCENARIO changed networksetup: $command_call"
+  done
+  for command_call in "${TEST_IPCONFIG_CALLS[@]}"; do
+    [[ "$command_call" != set\ * && "$command_call" != removeServiceWithId\ * ]] || fail "default $TEST_DEFAULT_SCENARIO changed DHCP: $command_call"
+  done
+  for command_call in "${TEST_SCUTIL_CALLS[@]}"; do
+    [[ "$command_call" != --renew* ]] || fail "default $TEST_DEFAULT_SCENARIO renewed DHCP: $command_call"
+  done
+done
+
+# When a portal candidate is returned but the same Wi-Fi can reach the
+# direct-internet probes, do not open the candidate. Exercise both ordinary
+# and diagnose runs with this success stub in a child shell; the global
+# direct_internet_open failure stub above remains unchanged for other tests.
+for DIRECT_CHECK_MODE in normal diagnose; do
+  DIRECT_CHECK_RESULT_FILE="$TMP_ROOT/direct-check-$DIRECT_CHECK_MODE.result"
+  (
+    TEST_DIRECT_INTERNET_CALLS=0
+    direct_internet_open() {
+      TEST_DIRECT_INTERNET_CALLS=$((TEST_DIRECT_INTERNET_CALLS + 1))
+      return 0
+    }
+    quick_detect() {
+      PORTAL_URL="$TEST_PORTAL_URL"
+      PORTAL_SOURCE="http://captive-probe.example/check"
+      PORTAL_METHOD="fixture-302"
+      FALLBACK_URL=""
+      INTERNET_ALREADY_OPEN=0
+    }
+    TEST_ISOLATION_BROWSER_AVAILABLE=1
+    TEST_TRANSPORT_START_MODE="ready"
+    TEST_TRANSPORT_COMMANDS=()
+    TEST_SYSTEM_OPEN_URLS=()
+    TEST_TRANSPORT_STOP_CALLS=0
+    reset_main_state
+    if [[ "$DIRECT_CHECK_MODE" == diagnose ]]; then
+      if main --diagnose >"$TMP_ROOT/direct-check-$DIRECT_CHECK_MODE.stdout"; then
+        DIRECT_MAIN_STATUS=0
+      else
+        DIRECT_MAIN_STATUS=$?
+      fi
+    else
+      if main >"$TMP_ROOT/direct-check-$DIRECT_CHECK_MODE.stdout"; then
+        DIRECT_MAIN_STATUS=0
+      else
+        DIRECT_MAIN_STATUS=$?
+      fi
+    fi
+    DIRECT_PORTAL_STATE=cleared
+    [[ -z "$PORTAL_URL" && -z "$FALLBACK_URL" ]] || DIRECT_PORTAL_STATE=present
+    print -r -- "$DIRECT_MAIN_STATUS|$TEST_DIRECT_INTERNET_CALLS|${#TEST_TRANSPORT_COMMANDS[@]}|${#TEST_SYSTEM_OPEN_URLS[@]}|$INTERNET_ALREADY_OPEN|$ACCESS_STATE|$DIRECT_PORTAL_STATE" >"$DIRECT_CHECK_RESULT_FILE"
+  ) || fail "$DIRECT_CHECK_MODE direct-internet confirmation mock failed"
+  DIRECT_CHECK_RESULT="$(<"$DIRECT_CHECK_RESULT_FILE")"
+  DIRECT_CHECK_FIELDS=("${(@s:|:)DIRECT_CHECK_RESULT}")
+  assert_equal "0" "${DIRECT_CHECK_FIELDS[1]}" "$DIRECT_CHECK_MODE verified direct internet exit status"
+  assert_equal "1" "${DIRECT_CHECK_FIELDS[2]}" "$DIRECT_CHECK_MODE direct internet probe count"
+  assert_equal "0" "${DIRECT_CHECK_FIELDS[3]}" "$DIRECT_CHECK_MODE must not open a portal page"
+  assert_equal "0" "${DIRECT_CHECK_FIELDS[4]}" "$DIRECT_CHECK_MODE must not open a system browser"
+  assert_equal "1" "${DIRECT_CHECK_FIELDS[5]}" "$DIRECT_CHECK_MODE direct internet state"
+  assert_equal "verified" "${DIRECT_CHECK_FIELDS[6]}" "$DIRECT_CHECK_MODE access state"
+  assert_equal "cleared" "${DIRECT_CHECK_FIELDS[7]}" "$DIRECT_CHECK_MODE portal candidate state"
+done
+
 # Diagnose must not open a browser or change system networking.
 TEST_TRANSPORT_COMMANDS=()
 TEST_TRANSPORT_START_CALLS=0
@@ -860,6 +1073,239 @@ assert_equal "1" "$OPEN_TARGET_LAUNCHED" "unconfirmed session did start a browse
 if grep -Ei 'portal-opened|status=success|认证页面已打开' "$RUN_LOG" "$TMP_ROOT/main-unconfirmed.stdout" >/dev/null; then
   fail "unconfirmed browser state must not report portal-opened or success"
 fi
+
+# A missing current-session snapshot must fail closed even when an older
+# backup remains in the state directory. Record all attempted writes in a
+# temporary file so this check cannot alter system networking.
+AUTO_MISSING_STATE_DIR="$TMP_ROOT/state/automatic-missing-current"
+mkdir -p "$AUTO_MISSING_STATE_DIR"
+cp "$TMP_ROOT/proxy-enabled.zsh" "$AUTO_MISSING_STATE_DIR/older-valid.zsh"
+AUTO_MISSING_WRITE_LOG="$TMP_ROOT/automatic-missing-writes.txt"
+if (
+  STATE_DIR="$AUTO_MISSING_STATE_DIR"
+  LAST_STATE_FILE="$AUTO_MISSING_STATE_DIR/missing-current.zsh"
+  DRY_RUN=0
+  sudo_run() { print -r -- "$*" >>"$AUTO_MISSING_WRITE_LOG"; return 0; }
+  restore_network automatic
+); then
+  fail "automatic restore must reject a missing current-session snapshot"
+fi
+[[ ! -s "$AUTO_MISSING_WRITE_LOG" ]] || fail "automatic restore must not write values from an older snapshot"
+
+# Manual restoration must return nonzero if any saved setting failed to write.
+STATE_DIR="$TMP_ROOT/state/manual-write-failure"
+mkdir -p "$STATE_DIR"
+cp "$TMP_ROOT/proxy-enabled.zsh" "$STATE_DIR/failed-restore.zsh"
+TEST_SUDO_CALLS=()
+TEST_FAIL_RESTORE_WRITES=1
+TEST_USE_PRODUCTION_SUDO_RUN=1
+reset_main_state
+if main --restore >"$TMP_ROOT/manual-restore-failure.stdout"; then
+  MAIN_STATUS=0
+else
+  MAIN_STATUS=$?
+fi
+TEST_FAIL_RESTORE_WRITES=0
+TEST_USE_PRODUCTION_SUDO_RUN=0
+assert_equal "1" "$MAIN_STATUS" "manual restore write failure exit status"
+[[ "${TEST_SUDO_CALLS[*]}" == *"networksetup -setdnsservers Wi-Fi Empty"* ]] || fail "manual restore failure must exercise the stubbed privileged write"
+grep -F "END run=$RUN_ID exit_code=1 result=restore-failed" "$RUN_LOG" >/dev/null || fail "manual restore failure must be recorded in the run result"
+
+# Drive the real event lifecycle through fixture functions only. The DHCP
+# helper below is the production implementation; its first lookup is empty,
+# so waiting-dhcp is exercised without a real network or a delay.
+RUN_ID="event-normal"
+RUN_LOG="$LOG_ROOT/runs/$RUN_ID.log"
+LATEST_LOG="$LOG_ROOT/latest.log"
+EVIDENCE_DIR="$LOG_ROOT/runs/$RUN_ID.evidence"
+EVENT_DHCP_LOOKUP_FILE="$TMP_ROOT/event-dhcp-lookups.txt"
+: >"$EVENT_DHCP_LOOKUP_FILE"
+current_ipv4() {
+  local lookup_count
+  lookup_count="$(<"$EVENT_DHCP_LOOKUP_FILE")"
+  lookup_count=$(( ${lookup_count:-0} + 1 ))
+  print -r -- "$lookup_count" >"$EVENT_DHCP_LOOKUP_FILE"
+  (( lookup_count >= 2 )) && print -- "192.0.2.10"
+}
+current_router() { print -- "192.0.2.1"; }
+wait_for_network() { wait_for_network_for_event_tests; }
+sleep() { :; }
+TEST_EVENT_PROBE_CALLS=0
+probe_urls() { print -- "http://probe.example/first"; }
+probe_retry_urls() { print -- "http://probe.example/retry"; }
+probe_one() {
+  TEST_EVENT_PROBE_CALLS=$((TEST_EVENT_PROBE_CALLS + 1))
+  if [[ "$TEST_EVENT_PROBE_CALLS" -eq 2 ]]; then
+    PORTAL_URL="http://portal.example/session-secret?ticket=event-secret"
+    PORTAL_METHOD="http-302"
+    return 0
+  fi
+  return 1
+}
+TEST_TRANSPORT_START_MODE="ready"
+TEST_BROWSER_STATE="loaded"
+TEST_ACCESS_STATE="verified"
+TEST_QUICK_DETECT_MODE="portal"
+quick_detect() { quick_detect_for_event_tests; }
+TEST_TRANSPORT_COMMANDS=()
+TEST_TRANSPORT_START_CALLS=0
+TEST_TRANSPORT_STOP_CALLS=0
+TEST_WAIT_FOR_ACCESS_CALLS=0
+reset_main_state
+export WIFI_FIX_PROBE_ROUNDS=2
+wait_for_access() {
+  TEST_WAIT_FOR_ACCESS_CALLS=$((TEST_WAIT_FOR_ACCESS_CALLS + 1))
+  ACCESS_STATE="$TEST_ACCESS_STATE"
+  status_message "access-verified" "event fixture response must stay off stdout"
+}
+if main --events-json >"$TMP_ROOT/events-normal.stdout"; then
+  MAIN_STATUS=0
+else
+  MAIN_STATUS=$?
+fi
+assert_equal "0" "$MAIN_STATUS" "event run exit status"
+assert_equal "1" "$OPEN_TARGET_LAUNCHED" "event run opens one mocked portal window"
+assert_equal "1" "$TEST_WAIT_FOR_ACCESS_CALLS" "event run waits for mocked access"
+
+# Verify the real lock boundary with one background process that holds only a
+# temporary state-file lock. The holder is released and reaped before moving on.
+BUSY_STATE_DIR="$TMP_ROOT/state/busy-events"
+BUSY_LOCK_FILE="$BUSY_STATE_DIR/session.lock"
+BUSY_READY_FILE="$TMP_ROOT/busy-lock.ready"
+BUSY_RELEASE_FILE="$TMP_ROOT/busy-lock.release"
+mkdir -p "$BUSY_STATE_DIR"
+(
+  zmodload zsh/system || exit 1
+  exec {TEST_HELD_LOCK_FD}>"$BUSY_LOCK_FILE" || exit 1
+  zsystem flock -t 0 -f TEST_HELD_LOCK_FD "$BUSY_LOCK_FILE" || exit 1
+  : >"$BUSY_READY_FILE"
+  while [[ ! -e "$BUSY_RELEASE_FILE" ]]; do command sleep 0.02; done
+) &
+BUSY_HOLDER_PID=$!
+TEST_CHILD_PIDS+=("$BUSY_HOLDER_PID")
+for attempt in {1..100}; do
+  [[ -e "$BUSY_READY_FILE" ]] && break
+  command sleep 0.01
+done
+[[ -e "$BUSY_READY_FILE" ]] || fail "temporary lock holder did not acquire the fixture lock"
+RUN_ID="event-busy"
+RUN_LOG="$LOG_ROOT/runs/$RUN_ID.log"
+EVIDENCE_DIR="$LOG_ROOT/runs/$RUN_ID.evidence"
+STATE_DIR="$BUSY_STATE_DIR"
+reset_main_state
+if main --events-json --restore >"$TMP_ROOT/events-busy.stdout" 2>"$TMP_ROOT/events-busy.stderr"; then
+  MAIN_STATUS=0
+else
+  MAIN_STATUS=$?
+fi
+assert_equal "1" "$MAIN_STATUS" "busy lock exit status"
+: >"$BUSY_RELEASE_FILE"
+wait "$BUSY_HOLDER_PID" 2>/dev/null || true
+TEST_CHILD_PIDS=()
+
+# Invalid CLI input should emit an error event followed by a finished event,
+# and version/help paths must keep their existing no-log behavior.
+ERROR_LOG_ROOT="$TMP_ROOT/logs/event-error"
+if WIFI_FIX_NO_MAIN=0 WIFI_FIX_LOG_ROOT="$ERROR_LOG_ROOT" \
+   WIFI_FIX_STATE_DIR="$TMP_ROOT/state/event-error" WIFI_FIX_RUN_ID="event-error" \
+   "$ROOT/bin/wifi-fix" --events-json --not-a-real-option >"$TMP_ROOT/events-error.stdout" 2>/dev/null; then
+  MAIN_STATUS=0
+else
+  MAIN_STATUS=$?
+fi
+assert_equal "1" "$MAIN_STATUS" "invalid argument event exit status"
+[[ -f "$ERROR_LOG_ROOT/runs/event-error.log" ]] || fail "invalid argument should create a private run log"
+
+# A signal delivered to a fixture-only child while it waits must close the
+# run, write the latest log, and describe interruption in both channels.
+cat >"$TMP_ROOT/interrupt-child.zsh" <<'EOF'
+#!/bin/zsh
+set -u
+export WIFI_FIX_NO_MAIN=1
+source "$1"
+check_platform() { :; }
+detect_wifi() { WIFI_SERVICE="Wi-Fi"; WIFI_DEVICE="en0"; }
+wait_for_network() {
+  : >"$WIFI_TEST_INTERRUPT_READY"
+  while true; do :; done
+}
+network_fingerprint() { print -- "fixture-network"; }
+log_snapshot() { :; }
+main --events-json
+EOF
+INTERRUPT_LOG_ROOT="$TMP_ROOT/logs/event-interrupt"
+INTERRUPT_READY_FILE="$TMP_ROOT/event-interrupt.ready"
+INTERRUPT_EVENTS_FILE="$TMP_ROOT/events-interrupted.stdout"
+WIFI_FIX_LOG_ROOT="$INTERRUPT_LOG_ROOT" WIFI_FIX_STATE_DIR="$TMP_ROOT/state/event-interrupt" \
+WIFI_FIX_RUN_ID="event-interrupted" WIFI_TEST_INTERRUPT_READY="$INTERRUPT_READY_FILE" \
+  zsh -f "$TMP_ROOT/interrupt-child.zsh" "$ROOT/bin/wifi-fix" >"$INTERRUPT_EVENTS_FILE" 2>/dev/null &
+INTERRUPT_PID=$!
+TEST_CHILD_PIDS+=("$INTERRUPT_PID")
+for attempt in {1..100}; do
+  [[ -e "$INTERRUPT_READY_FILE" ]] && break
+  command sleep 0.01
+done
+[[ -e "$INTERRUPT_READY_FILE" ]] || fail "interrupt fixture did not reach its wait point"
+kill -TERM "$INTERRUPT_PID"
+if wait "$INTERRUPT_PID"; then
+  INTERRUPT_STATUS=0
+else
+  INTERRUPT_STATUS=$?
+fi
+TEST_CHILD_PIDS=()
+assert_equal "143" "$INTERRUPT_STATUS" "SIGTERM exit status"
+grep -F "END run=event-interrupted exit_code=143 result=interrupted" "$INTERRUPT_LOG_ROOT/runs/event-interrupted.log" >/dev/null || fail "interrupted run log must end with the interrupted result"
+cmp "$INTERRUPT_LOG_ROOT/runs/event-interrupted.log" "$INTERRUPT_LOG_ROOT/latest.log" >/dev/null || fail "interrupted run should refresh latest.log"
+
+cat >"$TMP_ROOT/check-events.py" <<'PY'
+import json
+import math
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+mode = sys.argv[2]
+raw = path.read_text(encoding="utf-8")
+lines = raw.splitlines()
+assert lines, f"{mode}: no events were written"
+events = [json.loads(line) for line in lines]
+for event in events:
+    assert isinstance(event, dict), f"{mode}: event is not an object"
+    assert event.get("version") == 1, f"{mode}: missing protocol version"
+    assert isinstance(event.get("run_id"), str) and event["run_id"], f"{mode}: missing run_id"
+    assert isinstance(event.get("code"), str), f"{mode}: missing code"
+    elapsed = event.get("elapsed")
+    assert isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool) and math.isfinite(elapsed) and elapsed >= 0, f"{mode}: invalid elapsed seconds"
+finished = [event for event in events if event["code"] == "finished"]
+assert len(finished) == 1 and events[-1] is finished[0], f"{mode}: expected one final finished event"
+final = finished[0]
+for key in ("exit_code", "page", "access", "restore", "proxy_verify", "result"):
+    assert key in final, f"{mode}: finished event lacks {key}"
+assert isinstance(final["exit_code"], int) and not isinstance(final["exit_code"], bool), f"{mode}: invalid exit_code"
+assert final["page"] in {"none", "loaded", "failed", "closed", "unconfirmed"}, f"{mode}: invalid page state"
+assert final["access"] in {"unconfirmed", "verified", "timeout", "closed", "network-changed", "no-window"}, f"{mode}: invalid access state"
+assert final["restore"] in {"none", "pending", "completed", "failed", "disabled", "dry-run"}, f"{mode}: invalid restore state"
+assert final["proxy_verify"] in {"none", "matched", "mismatch", "not-wifi-primary", "unknown"}, f"{mode}: invalid proxy verification state"
+codes = {event["code"] for event in events}
+if mode == "normal":
+    assert {"checking", "waiting-dhcp", "probing", "retrying", "portal-found", "window-started", "page-loaded", "access-verified"} <= codes, f"normal: missing lifecycle or status_message code: {codes}"
+    assert final["exit_code"] == 0 and final["result"] == "internet-verified", f"normal: wrong final outcome"
+    assert final["page"] == "loaded" and final["access"] == "verified", f"normal: wrong final page/access state"
+    assert "event-secret" not in raw and "portal.example" not in raw, "event payload leaked a URL value"
+elif mode == "busy":
+    assert "busy" in codes, "busy: missing busy event"
+    assert final["exit_code"] == 1 and final["result"] == "busy", "busy: wrong finished outcome"
+elif mode == "error":
+    assert "error" in codes, "error: missing error event"
+    assert final["exit_code"] == 1 and final["result"] == "error", "error: wrong finished outcome"
+elif mode == "interrupted":
+    assert "interrupted" in codes, "interrupted: missing interruption event"
+    assert final["exit_code"] == 143 and final["result"] == "interrupted", "interrupted: wrong finished outcome"
+PY
+python3 -IB "$TMP_ROOT/check-events.py" "$TMP_ROOT/events-normal.stdout" normal
+python3 -IB "$TMP_ROOT/check-events.py" "$TMP_ROOT/events-busy.stdout" busy
+python3 -IB "$TMP_ROOT/check-events.py" "$TMP_ROOT/events-error.stdout" error
+python3 -IB "$TMP_ROOT/check-events.py" "$INTERRUPT_EVENTS_FILE" interrupted
 
 python3 -IB "$ROOT/tests/test_transport.py" -v
 print -- "PASS: wifi-fix shell assertions=$TEST_ASSERTIONS"

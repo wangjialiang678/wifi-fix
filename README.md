@@ -1,104 +1,51 @@
-# wifi-fix
+# Wi-Fi Fix
 
-`wifi-fix` 用来解决 macOS 已连接酒店、机场或咖啡店 Wi-Fi，但认证页面没有自动弹出的问题。
+连上酒店、机场或咖啡店 Wi-Fi，却没有弹出登录页？Wi-Fi Fix 会查找网络提供的认证入口，最多打开一个认证窗口，并检查 Wi-Fi 是否真的可以上网。
 
-默认模式等待 DHCP 就绪，在本机临时启动一个只监听回环地址的 SOCKS5 转发器。入口探测和独立认证窗口共用它，由转发器在 Wi-Fi 上解析域名和建连。Clash、系统代理、DNS、路由和已有浏览器配置保持原样。
+[English](README.en.md) · [使用与排障](docs/direct-guide.md) · [设计与兼容性](docs/lessons-learned.md) · [版本记录](CHANGELOG.md) · [验证清单](docs/verification.md)
 
-## 直接运行与安装
+**原生应用适用 macOS 14+ · 测试版**。普通检查不需要管理员权限，保留现有系统代理、DNS、路由和浏览器配置。它不能绕过登录、付费或使用条款，也无法保证所有 VPN 和认证系统都兼容。
 
-离线运行需要本机已有 Python 3.9 或更高版本和 Chrome、Chromium、Brave 或 Edge。Python 只使用标准库。可预先在项目目录运行 `./bin/wifi-fix --version` 和 `python3 --version` 核对环境。外出时保留 `bin` 里的两个文件，连接酒店 Wi-Fi 后直接运行 `./bin/wifi-fix`。
+## 出发前准备
 
-如需安装到个人命令目录，运行以下脚本。
+应用使用系统 WebKit 认证窗口，不用安装 Python、Chrome 或开发工具。遇到证书警告请停止并核对网络。
 
-```bash
-cd wifi-fix
+### 菜单栏应用
+
+将已构建的 `Wi-Fi Fix.app` 放进 `~/Applications` 或 `/Applications` 并打开。点击 **开始检查**，在弹出的网页完成认证。收起进度窗后检查继续，点菜单可回看。只想排查时选 **仅诊断**。兼容的 MacSleep 运行时会接管菜单入口，退出后恢复独立图标。
+
+当前源码支持本地构建，需先安装 Xcode 命令行工具。原生应用不包含 Python。详细步骤见[构建说明](apps/macos/README.md)。本地临时签名构建未获 Apple 公证。
+
+```sh
+make app
+open "build/Wi-Fi Fix.app"
+```
+
+### 命令行
+
+安装应用后，可在仓库根目录运行 `./install.sh --app` 将命令链接到应用。也可直接调用应用内命令，无需安装开发依赖。详见 [Agent 接口与二次开发](docs/agent-api.md)。
+
+如需只运行源码版脚本，请准备 Python 3.9+ 和 Chrome、Chromium、Brave 或 Edge。缺少浏览器时会尝试系统认证助手，无法保证使用独立通道。
+
+```sh
+./bin/wifi-fix
+# 可选，安装到 ~/.local/bin
 ./install.sh
-```
-
-先从当前项目页面下载或克隆仓库，再进入仓库目录执行上述命令。文档不写死托管账号或个人目录。
-
-默认将 `wifi-fix` 和 `wifi_transport.py` 一起安装到 `~/.local/bin/`。如果终端找不到命令，按安装器提示把 `~/.local/bin` 加入 `PATH`。
-
-## 使用
-
-连接酒店 Wi-Fi 后运行：
-
-```bash
-wifi-fix
-```
-
-默认模式无需管理员权限。请保持终端运行，在独立窗口完成认证。主页面加载和 Wi-Fi 放行分开确认。默认等待 180 秒，检测到网络变化、关闭窗口或按 Ctrl+C 会结束临时会话。正常模式退出码 0 表示通过联网检查，2 表示未确认。缺少隔离浏览器时，系统认证助手只能作为备用，无法保证它使用专用通道。
-
-要保留 AI 和其他应用的连接，请优先使用默认模式或 `--diagnose`。仅在明确接受网络设置变化和短时断网时，才考虑需要管理员权限的修复。
-
-```bash
-wifi-fix --repair
-```
-
-`--repair` 会先备份 Wi-Fi 设置，再临时切换为自动 DNS 并更新现有 Wi-Fi 服务的 DHCP 租约。有隔离浏览器时，修复和还原都保留代理设置。缺少隔离浏览器时，完整救援会暂时关闭 Wi-Fi 代理并重启 macOS 认证组件，可能短时影响连接和 Clash。
-
-修复模式最多等待 3 分钟，然后自动还原本次修改的配置。超时、切换网络或中断时也会尝试还原。需要从最近快照手动还原时运行：
-
-```bash
-wifi-fix --restore
-```
-
-只收集信息、不打开浏览器：
-
-```bash
 wifi-fix --diagnose
 ```
 
-修复后如果需要保留当前设置：
+默认等待认证约 180 秒。不要提前关闭认证窗口或退出终端。已联网时不会打开新网页。普通检查退出码 0 表示确认联网，2 表示未确认，1 表示执行出错或已有任务。诊断退出码 0 只表示诊断完成。
 
-```bash
-wifi-fix --repair --no-auto-restore
-```
+高级修复会修改系统网络配置并可能暂时断网，仅在明确需要时通过终端执行。先阅读[修复与还原说明](docs/direct-guide.md#高级修复)。
 
-自动或手动恢复时，终端会分别报告设置写回和 macOS 默认代理的核验结果。代理仍未生效时可参照[直接操作指南](docs/direct-guide.md)。
+## 隐私与反馈
 
-默认终端只显示“检查、打开认证、等待、恢复”等必要状态，详细诊断全部写入日志。排错时可显示完整过程：
+请在进度窗选择 **复制摘要**，核对内容后再分享。完整日志仍可能包含 IP、主机名、DNS 和代理信息。不要公开运行日志、原始响应、快照或带参数的认证地址。详见[隐私与报告问题](SECURITY.md)。
 
-```bash
-wifi-fix --verbose
-```
+## 卸载和开发
 
-## 日志
+退出应用后把 App 移入废纸篓。命令行用户可将安装目录内的 `wifi-fix`、`wifi_transport.py`、`wifi_snapshot.zsh` 移到备份目录。移除前若有未还原的网络设置，请先完成还原。日志与备份独立保存。
 
-可直接分享给 AI 分析的摘要日志：
+`make all` 运行语法检查、离线测试和界面状态回放，需要 Swift、Python 和 OpenSSL，测试只使用本地回环服务。`make check-darwin` 验证真实网卡绑定与子进程清理，不向上游发请求。另可运行 `make test-portal` 做本地 WebKit 窗口测试。
 
-```text
-~/Library/Logs/wifi-fix/latest.log
-```
-
-每次运行的原始响应保存在同目录的 `.evidence` 文件夹中。它可能包含酒店生成的一次性认证参数，默认权限仅限当前用户；不要把该文件夹公开上传。
-
-摘要日志包含：当前接口、匿名网络指纹、IP、网关、DHCP、DNS、系统代理、环境代理、隧道接口、macOS 认证组件故障分类、每个探测请求的阶段和耗时、认证地址识别方式、网络是否在运行中发生切换，以及最终结论。URL 查询参数会自动脱敏。
-
-## 识别能力
-
-- HTTP `Location` 跳转
-- HTTP `Refresh` 跳转
-- 页面 JavaScript 跳转
-- 动态拼接的 JavaScript 跳转
-- HTML Meta Refresh
-- WISPr/WISP `NextURL`
-- Apple 正常联网响应，用于避免误报
-
-## 安全边界
-
-脚本不会绕过酒店认证、付费或使用条款，只负责找到酒店原本应展示的认证页面。公共网络实现差异很大，因此不能保证覆盖所有酒店；未识别时，日志会保留足够证据继续分析。
-
-## 文档
-
-- [完整复盘：教训、尝试与最终方案](docs/lessons-learned.md)
-- [直接结论：用户与 AI 操作指南](docs/direct-guide.md)
-
-## 开发
-
-```bash
-make all
-make check-darwin
-```
-
-项目面向 macOS。`make all` 检查脚本语法并执行全部离线测试；用例使用环回服务与临时测试证书，需本机已有 `openssl`。`make check-darwin` 只验证真实网卡绑定和子进程清理，不发送上游 DNS 或业务请求。
+[MIT](LICENSE)

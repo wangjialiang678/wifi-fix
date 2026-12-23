@@ -5,3 +5,11 @@
 .vscode/
 tests/.artifacts/
 
+/build/
+/dist/
+__pycache__/
+*.pyc
+*.evidence
+*.pcap*
+/private/
+/.local/

@@ -13,5 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Run tests
-        run: zsh tests/test.sh
+        run: make all
+      - name: Build menu bar app
+        run: make app
 
