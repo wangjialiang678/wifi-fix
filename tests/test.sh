@@ -16,9 +16,12 @@ fail() {
   exit 1
 }
 
+TEST_ASSERTIONS=0
+
 assert_equal() {
   local expected="$1" actual="$2" label="$3"
   [[ "$actual" == "$expected" ]] || fail "$label: expected '$expected', got '$actual'"
+  TEST_ASSERTIONS=$((TEST_ASSERTIONS + 1))
 }
 
 zsh -n "$ROOT/bin/wifi-fix"
@@ -51,12 +54,19 @@ assert_equal "javascript-concat|https://portal.example/jump.php?lang=en-US&r=tok
 assert_equal "wisp-nexturl|http://portal.example/login?token=abc&step=1" "$(extract_body_portal "$TMP_ROOT/wisp.xml")" "WISP NextURL"
 assert_equal "meta-refresh|http://portal.example/start?token=abc" "$(extract_body_portal "$TMP_ROOT/meta.html")" "Meta refresh"
 assert_equal "http-refresh|http://portal.example/header?token=abc" "$(extract_header_portal "$TMP_ROOT/headers.txt")" "HTTP Refresh"
-assert_equal "http://portal.example/login?token=<redacted>&step=<redacted>" "$(redact_url 'http://portal.example/login?token=abc&step=1')" "URL redaction"
+assert_equal "http://portal.example/login?<redacted>" "$(redact_url 'http://portal.example/login?token=abc&step=1')" "URL redaction"
+assert_equal "https://portal.test/login?<redacted>" "$(redact_url 'https://portal.test/login?ticket=abc&=sensitive')" "empty-name query redaction"
+assert_equal "https://portal.test/login#<redacted>" "$(redact_url 'https://portal.test/login#secret-fragment')" "fragment redaction"
 
 is_usable_portal_url "http://portal.example/login" || fail "portal URL should be accepted"
 if is_usable_portal_url "http://captive.apple.com/hotspot-detect.html"; then
   fail "known connectivity URL should be rejected as a portal"
 fi
+for connectivity_url in "https://1.1.1.1/" "https://1.0.0.1/" "https://8.8.8.8/" "https://8.8.4.4/" "http://198.18.2.76/"; do
+  if is_usable_portal_url "$connectivity_url"; then
+    fail "public connectivity IP or Fake-IP should be rejected as a portal: $connectivity_url"
+  fi
+done
 
 proxy_conflict_log='Parameters using custom proxy configuration; required interface: en0; interface: lo0; proxy error'
 captive_agent_log_has_proxy_conflict "$proxy_conflict_log" || fail "captive-agent proxy conflict should be detected"
@@ -64,33 +74,129 @@ if captive_agent_log_has_proxy_conflict 'direct request timed out'; then
   fail "ordinary timeout should not be classified as a captive-agent proxy conflict"
 fi
 
-AUTO_REPAIR_ALLOWED=1
-DO_REPAIR=0
-DO_OPEN=1
-INTERNET_ALREADY_OPEN=0
-PORTAL_URL=""
-assert_equal "read-only-path-unresolved" "$(auto_repair_reason)" "unresolved default path should auto-repair"
+# Exercise proxy read-back using fixtures only. sudo, the command runner, and
+# the primary interface lookup are stubbed so these cases never touch network
+# settings or query the real Mac's network state.
+mkdir -p "$TMP_ROOT/logs/runs" "$TMP_ROOT/state"
+: >"$RUN_LOG"
+WIFI_DEVICE="en0"
+primary_network_interface() { print -- "en0"; }
+scutil() {
+  if [[ "${1:-}" == "--proxy" ]]; then
+    cat "$SCUTIL_PROXY_FIXTURE"
+  else
+    return 1
+  fi
+}
+sudo() { return 0; }
+sudo_run() { return 0; }
 
-PORTAL_URL="https://portal.example/login"
-system_proxy_enabled() { return 0; }
-custom_dns_configured() { return 1; }
-assert_equal "portal-found-system-proxy-enabled" "$(auto_repair_reason)" "system proxy should auto-repair before opening portal"
+cat >"$TMP_ROOT/proxy-enabled.zsh" <<'EOF'
+WIFI_SERVICE='Wi-Fi'
+dns_auto=1
+dns_servers=()
+web_enabled=Yes
+web_server=proxy.example
+web_port=8080
+secure_enabled=Yes
+secure_server=proxy.example
+secure_port=8080
+socks_enabled=No
+socks_server=
+socks_port=
+pac_enabled=No
+pac_url=
+discovery_enabled=Off
+EOF
+cat >"$TMP_ROOT/proxy-disabled.zsh" <<'EOF'
+WIFI_SERVICE='Wi-Fi'
+dns_auto=1
+dns_servers=()
+web_enabled=No
+web_server=
+web_port=
+secure_enabled=No
+secure_server=
+secure_port=
+socks_enabled=No
+socks_server=
+socks_port=
+pac_enabled=No
+pac_url=
+discovery_enabled=Off
+EOF
 
-system_proxy_enabled() { return 1; }
-custom_dns_configured() { return 0; }
-assert_equal "portal-found-custom-dns" "$(auto_repair_reason)" "custom DNS should auto-repair before opening portal"
+cat >"$TMP_ROOT/scutil-proxy-enabled.txt" <<'EOF'
+<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 8080
+  HTTPProxy : proxy.example
+  HTTPSEnable : 1
+  HTTPSPort : 8080
+  HTTPSProxy : proxy.example
+  SOCKSEnable : 0
+  SOCKSPort : 0
+  SOCKSProxy :
+  ProxyAutoConfigEnable : 0
+  ProxyAutoDiscoveryEnable : 0
+}
+EOF
+cat >"$TMP_ROOT/scutil-proxy-disabled.txt" <<'EOF'
+<dictionary> {
+  HTTPEnable : 0
+  HTTPPort : 0
+  HTTPProxy :
+  HTTPSEnable : 0
+  HTTPSPort : 0
+  HTTPSProxy :
+  SOCKSEnable : 0
+  SOCKSPort : 0
+  SOCKSProxy :
+  ProxyAutoConfigEnable : 0
+  ProxyAutoDiscoveryEnable : 0
+}
+EOF
+cat >"$TMP_ROOT/scutil-proxy-scoped.txt" <<'EOF'
+<dictionary> {
+  HTTPEnable : 0
+  HTTPPort : 0
+  HTTPProxy :
+  HTTPSEnable : 0
+  HTTPSPort : 0
+  HTTPSProxy :
+  SOCKSEnable : 0
+  SOCKSPort : 0
+  SOCKSProxy :
+  ProxyAutoConfigEnable : 0
+  ProxyAutoDiscoveryEnable : 0
+  __SCOPED__ : <dictionary> {
+    en0 : <dictionary> {
+      HTTPEnable : 1
+      HTTPPort : 9999
+      HTTPProxy : scoped-proxy.example
+    }
+  }
+}
+EOF
 
-custom_dns_configured() { return 1; }
-if auto_repair_reason >/dev/null; then
-  fail "clean portal path should not auto-repair"
-fi
+SCUTIL_PROXY_FIXTURE="$TMP_ROOT/scutil-proxy-enabled.txt"
+LAST_STATE_FILE="$TMP_ROOT/proxy-enabled.zsh"
+normal_restore_output="$(restore_network automatic)"
+assert_equal "matched" "$(sed -n 's/.*PROXY_VERIFY status=\([a-z-]*\).*/\1/p' "$RUN_LOG" | tail -1)" "effective proxy read-back"
 
-PORTAL_URL=""
-AUTO_REPAIR_ALLOWED=0
-if auto_repair_reason >/dev/null; then
-  fail "--no-auto-repair state should prevent automatic repair"
-fi
-AUTO_REPAIR_ALLOWED=1
+: >"$RUN_LOG"
+SCUTIL_PROXY_FIXTURE="$TMP_ROOT/scutil-proxy-disabled.txt"
+LAST_STATE_FILE="$TMP_ROOT/proxy-enabled.zsh"
+mismatch_restore_output="$(restore_network automatic)"
+[[ "$mismatch_restore_output" == *"原系统代理尚未生效。"* ]] || fail "unapplied proxy settings should produce a terminal warning"
+grep -F "PROXY_VERIFY status=mismatch" "$RUN_LOG" >/dev/null || fail "unapplied proxy settings should be logged as a mismatch"
+grep -F "USER_STATUS code=proxy-mismatch" "$RUN_LOG" >/dev/null || fail "unapplied proxy settings should expose a user status"
+
+: >"$RUN_LOG"
+SCUTIL_PROXY_FIXTURE="$TMP_ROOT/scutil-proxy-scoped.txt"
+LAST_STATE_FILE="$TMP_ROOT/proxy-disabled.zsh"
+scoped_restore_output="$(restore_network automatic)"
+grep -F "PROXY_VERIFY status=matched" "$RUN_LOG" >/dev/null || fail "nested scoped proxy settings must not be mistaken for a global proxy mismatch"
 
 current_router() { print -- "192.0.2.1"; }
 CUSTOM_URLS=("http://custom.example/check" "http://198.51.100.1/")
@@ -100,6 +206,8 @@ urls="$(probe_urls)"
 
 command_output() { print -- '  SSID : <redacted>'; }
 assert_equal "unavailable" "$(current_ssid)" "redacted SSID handling"
+status_message "test-status" "页面加载出错"
+grep -F "USER_STATUS code=test-status message=页面加载出错" "$RUN_LOG" >/dev/null || fail "terminal message should be preserved in the log"
 
 DO_OPEN=0
 ensure_paths
@@ -111,6 +219,7 @@ REPAIR_PERFORMED=1
 RESTORE_COMPLETED=0
 INTERNET_ALREADY_OPEN=1
 AUTO_RESTORE_ALLOWED=1
+functions -c restore_network restore_network_for_proxy_restore_tests
 restore_network() { RESTORE_COMPLETED=1; }
 wait_for_login_and_restore
 assert_equal "1" "$RESTORE_COMPLETED" "successful repaired session should auto-restore"
@@ -129,9 +238,628 @@ WIFI_FIX_DATA_DIR="$TMP_ROOT/install/data" \
   "$ROOT/install.sh" >/dev/null
 cmp "$ROOT/bin/wifi-fix" "$TMP_ROOT/install/bin/wifi-fix" >/dev/null || fail "installed command differs from source"
 [[ -x "$TMP_ROOT/install/bin/wifi-fix" ]] || fail "installed command is not executable"
+cmp "$ROOT/bin/wifi_transport.py" "$TMP_ROOT/install/bin/wifi_transport.py" || fail "installed transport differs from source"
 
 assert_equal "wifi-fix $VERSION" "$(WIFI_FIX_NO_MAIN=0 "$ROOT/bin/wifi-fix" --version)" "version output"
 version_log_root="$TMP_ROOT/version-only-logs"
 WIFI_FIX_NO_MAIN=0 WIFI_FIX_LOG_ROOT="$version_log_root" "$ROOT/bin/wifi-fix" --version >/dev/null
 [[ ! -e "$version_log_root" ]] || fail "version output should not create a run log"
-print -- "PASS: wifi-fix tests"
+reset_main_state() {
+  DO_OPEN=1 DO_REPAIR=0 DO_RESTORE=0 FORCE_DEEP=0 DRY_RUN=0 DIAGNOSE_ONLY=0
+  ACCESS_STATE=unconfirmed
+  AUTO_RESTORE_ALLOWED=1 AUTH_WAIT_SECONDS=0 VERBOSE=0
+  PORTAL_URL="" PORTAL_SOURCE="" PORTAL_METHOD="" INTERNET_ALREADY_OPEN=0 FALLBACK_URL=""
+  PROBE_COUNT=0 PROBE_RESPONSES=0 PROBE_DNS_FAILURES=0 PROBE_CONNECT_FAILURES=0 PROBE_TIMEOUTS=0
+  CAPTIVE_PROXY_CONFLICT=0 CAPTIVE_ASSISTANT_LAUNCHED=0 OPEN_TARGET_LAUNCHED=0
+  REPAIR_PERFORMED=0 REPAIR_PENDING=0 REPAIR_PRESERVE_PROXY=0 RESTORE_COMPLETED=0 AUTH_WAIT_INTERRUPTED=0
+  ACTION_FAILURES=0 BROWSER_STATE=unconfirmed BROWSER_DETAIL="" DIAG_COLLECTED=0 TRANSPORT_PORT="" TRANSPORT_PID=""
+  CUSTOM_URLS=()
+}
+
+functions -c restore_network_for_proxy_restore_tests restore_network
+
+# 1.2.2: with a local proxy enabled, the default path must leave system
+# networking untouched and open the portal through the isolated browser.
+# These command/function stubs keep both the default and explicit-repair paths
+# offline and prevent any real system setting from being changed.
+TEST_PORTAL_URL="http://portal.example/login"
+TEST_SYSTEM_OPEN_URLS=()
+TEST_SUDO_RUN_ACTIONS=()
+TEST_NETWORKSETUP_CALLS=()
+TEST_IPCONFIG_CALLS=()
+TEST_SCUTIL_CALLS=()
+TEST_SUDO_CALLS=()
+TEST_ISOLATION_BROWSER_AVAILABLE=1
+
+check_platform() { :; }
+detect_wifi() { WIFI_SERVICE="Wi-Fi"; WIFI_DEVICE="en0"; }
+wait_for_network() { return 0; }
+network_fingerprint() { print -- "test-network-fingerprint"; }
+log_snapshot() { log "INFO" "TEST network-snapshot=mocked"; }
+find_isolation_browser() {
+  [[ "$TEST_ISOLATION_BROWSER_AVAILABLE" -eq 1 ]] || return 1
+  print -- "$TMP_ROOT/mock-chromium"
+}
+open() { TEST_SYSTEM_OPEN_URLS+=("$*"); return 0; }
+sudo() { TEST_SUDO_CALLS+=("$*"); return 0; }
+sudo_run() {
+  local description="$1"
+  shift
+  TEST_SUDO_RUN_ACTIONS+=("$description|$*")
+  return 0
+}
+networksetup() {
+  case "${1:-}" in
+    -getwebproxy) print -- "Enabled: Yes" ;;
+    -getdnsservers) print -- "192.0.2.53" ;;
+    -set*) TEST_NETWORKSETUP_CALLS+=("$*") ;;
+    *) TEST_NETWORKSETUP_CALLS+=("$*") ;;
+  esac
+  return 0
+}
+ipconfig() { TEST_IPCONFIG_CALLS+=("$*"); return 0; }
+scutil() { TEST_SCUTIL_CALLS+=("${1:-}"); return 1; }
+
+# Run the production transport lifecycle against a local mock child only.
+cat >"$TMP_ROOT/mock-wifi-transport.py" <<'EOF'
+import os
+import sys
+
+with open(os.environ["WIFI_TEST_TRANSPORT_PID_FILE"], "w", encoding="ascii") as handle:
+    handle.write(str(os.getpid()))
+if os.environ.get("WIFI_TEST_TRANSPORT_MODE") == "ready":
+    print("READY 32145", flush=True)
+for command in sys.stdin:
+    if command.strip() == "STOP":
+        break
+EOF
+(
+  WIFI_TRANSPORT="$TMP_ROOT/mock-wifi-transport.py"
+  WIFI_DEVICE="en0"
+  export WIFI_TEST_TRANSPORT_MODE="ready"
+  export WIFI_TEST_TRANSPORT_PID_FILE="$TMP_ROOT/transport-ready.pid"
+  current_ipv4() { print -- "192.0.2.10"; }
+  dhcp_option() { print -- "192.0.2.53"; }
+  current_router() { print -- "192.0.2.1"; }
+  start_transport || exit 1
+  [[ "$TRANSPORT_PORT" == "32145" ]] || { stop_transport; exit 1; }
+  test_transport_pid="$TRANSPORT_PID"
+  stop_transport || exit 1
+  if kill -0 "$test_transport_pid" 2>/dev/null; then exit 1; fi
+  exit 0
+) || fail "successful transport child should stop without a leftover process"
+
+(
+  WIFI_TRANSPORT="$TMP_ROOT/mock-wifi-transport.py"
+  WIFI_DEVICE="en0"
+  export WIFI_TEST_TRANSPORT_MODE="no-ready"
+  export WIFI_TEST_TRANSPORT_PID_FILE="$TMP_ROOT/transport-timeout.pid"
+  current_ipv4() { print -- "192.0.2.10"; }
+  dhcp_option() { print -- "192.0.2.53"; }
+  current_router() { print -- "192.0.2.1"; }
+  transport_ready() {
+    local attempt
+    for attempt in {1..100}; do
+      [[ -s "$WIFI_TEST_TRANSPORT_PID_FILE" ]] && return 1
+      sleep 0.02
+    done
+    return 1
+  }
+  start_transport && exit 1
+  [[ -s "$WIFI_TEST_TRANSPORT_PID_FILE" ]] || exit 1
+  test_transport_pid="$(cat "$WIFI_TEST_TRANSPORT_PID_FILE")"
+  if kill -0 "$test_transport_pid" 2>/dev/null; then exit 1; fi
+  exit 0
+) || fail "transport startup failure should clean up its child"
+
+# A valid browser state without trailing details is still a successful command.
+cat >"$TMP_ROOT/mock-navigation.py" <<'EOF'
+import os
+import sys
+for command in sys.stdin:
+    if command.strip() == "OPEN":
+        next(sys.stdin)
+        next(sys.stdin)
+        print("started", flush=True)
+        print(os.environ.get("MOCK_NAVIGATION_RESULT", "loaded"), flush=True)
+        break
+EOF
+(
+  TRANSPORT_PORT="32145"
+  OPEN_TARGET_LAUNCHED=0
+  BROWSER_STATE=none
+  BROWSER_DETAIL=""
+  coproc python3 -IBu "$TMP_ROOT/mock-navigation.py"
+  navigation_pid=$!
+  transport_command "/tmp/mock-browser" "http://portal.example/login" || exit 1
+  [[ "$BROWSER_STATE" == loaded && -z "$BROWSER_DETAIL" ]] || exit 1
+  wait "$navigation_pid" || exit 1
+  exit 0
+) || fail "browser state without details must return success"
+
+(
+  TRANSPORT_PORT="32145"
+  OPEN_TARGET_LAUNCHED=0
+  BROWSER_STATE=none
+  BROWSER_DETAIL=""
+  export MOCK_NAVIGATION_RESULT="failed reason=ERR_EMPTY_RESPONSE host=portal.test http=200"
+  coproc python3 -IBu "$TMP_ROOT/mock-navigation.py"
+  navigation_pid=$!
+  transport_command "/tmp/mock-browser" "http://portal.example/login" || exit 1
+  [[ "$BROWSER_STATE" == failed ]] || exit 1
+  [[ "$BROWSER_DETAIL" == "reason=ERR_EMPTY_RESPONSE host=portal.test http=200" ]] || exit 1
+  wait "$navigation_pid" || exit 1
+  exit 0
+) || fail "browser failure details must survive the zsh protocol"
+
+cat >"$TMP_ROOT/mock-diag.py" <<'EOF'
+import os
+import sys
+command = sys.stdin.readline().strip()
+with open(os.environ["MOCK_DIAG_COMMAND"], "w", encoding="utf-8") as handle:
+    handle.write(command)
+print("DIRECT_FAIL host=actual.portal.test port=443 reason=connect-reset count=2", flush=True)
+print("DNS host=actual.portal.test server=192.0.2.1 answers=198.18.1.1 usable=none errors=none fake=198.18.1.1", flush=True)
+print("END", flush=True)
+EOF
+(
+  TRANSPORT_PID="mock-diag"
+  PORTAL_URL="http://portal.example/login"
+  BROWSER_DETAIL="reason=ERR_EMPTY_RESPONSE host=actual.portal.test http=200"
+  export MOCK_DIAG_COMMAND="$TMP_ROOT/diag-command.txt"
+  : >"$RUN_LOG"
+  coproc python3 -IBu "$TMP_ROOT/mock-diag.py"
+  diag_pid=$!
+  transport_diagnostics || exit 1
+  wait "$diag_pid" || exit 1
+  [[ "$(<"$MOCK_DIAG_COMMAND")" == "DIAG actual.portal.test" ]] || exit 1
+  [[ "$(grep -c '^.*DIRECT_FAIL ' "$RUN_LOG")" -eq 1 ]] || exit 1
+  grep -F "DNS host=actual.portal.test" "$RUN_LOG" >/dev/null || exit 1
+  exit 0
+) || fail "DIAG should use the actual document host and finish at END"
+
+TEST_TRANSPORT_START_MODE="ready"
+TEST_TRANSPORT_START_CALLS=0
+TEST_TRANSPORT_STOP_CALLS=0
+TEST_TRANSPORT_COMMANDS=()
+TEST_WAIT_FOR_ACCESS_CALLS=0
+TEST_BROWSER_STATE="loaded"
+TEST_QUICK_DETECT_MODE="portal"
+
+start_transport() {
+  TEST_TRANSPORT_START_CALLS=$((TEST_TRANSPORT_START_CALLS + 1))
+  case "$TEST_TRANSPORT_START_MODE" in
+    ready)
+      TRANSPORT_PORT="32145"
+      TRANSPORT_PID="mock-transport"
+      return 0
+      ;;
+    timeout|unsafe)
+      TRANSPORT_PORT=""
+      TRANSPORT_PID=""
+      stop_transport
+      return 1
+      ;;
+    *) return 1 ;;
+  esac
+}
+stop_transport() {
+  TEST_TRANSPORT_STOP_CALLS=$((TEST_TRANSPORT_STOP_CALLS + 1))
+  TRANSPORT_PORT=""
+  TRANSPORT_PID=""
+  return 0
+}
+transport_command() {
+  local browser="$1" url="$2"
+  [[ "$browser" == /* ]] || return 2
+  [[ "$TRANSPORT_PORT" == <-> ]] || return 2
+  (( TRANSPORT_PORT >= 1024 && TRANSPORT_PORT <= 65535 )) || return 2
+  TEST_TRANSPORT_COMMANDS+=("$browser|$url")
+  OPEN_TARGET_LAUNCHED=1
+  BROWSER_STATE="$TEST_BROWSER_STATE"
+  return 0
+}
+wait_for_access() {
+  TEST_WAIT_FOR_ACCESS_CALLS=$((TEST_WAIT_FOR_ACCESS_CALLS + 1))
+  ACCESS_STATE="$TEST_ACCESS_STATE"
+  return 0
+}
+deep_diagnostics() {
+  TEST_DEEP_DIAGNOSTIC_CALLS=$((TEST_DEEP_DIAGNOSTIC_CALLS + 1))
+  return 0
+}
+TEST_DEEP_DIAGNOSTIC_CALLS=0
+
+# The production detector retries only the bounded core set after an empty round.
+(
+  functions -c quick_detect quick_detect_retry_test
+  TEST_PROBE_CALLS=0
+  PORTAL_URL=""
+  INTERNET_ALREADY_OPEN=0
+  probe_urls() { probe_retry_urls; }
+  probe_retry_urls() {
+    print -- "http://8.8.8.8/"
+    print -- "http://1.1.1.1/"
+    print -- "http://captive.apple.com/hotspot-detect.html"
+    print -- "http://neverssl.com/"
+  }
+  probe_one() {
+    TEST_PROBE_CALLS=$((TEST_PROBE_CALLS + 1))
+    if [[ "$TEST_PROBE_CALLS" -eq 6 ]]; then
+      PORTAL_URL="http://portal.example/retry-success"
+      return 0
+    fi
+    return 1
+  }
+  sleep() { :; }
+  quick_detect_retry_test
+  [[ "$TEST_PROBE_CALLS" -eq 6 && "$PORTAL_URL" == "http://portal.example/retry-success" ]] || exit 1
+  grep -F "PHASE retry-detection attempt=2" "$RUN_LOG" >/dev/null || exit 1
+  exit 0
+) || fail "second-round probe should stop at the first recovered portal"
+
+quick_detect() {
+  if [[ "$TEST_QUICK_DETECT_MODE" == "unavailable" ]]; then
+    PORTAL_URL=""
+    PORTAL_SOURCE=""
+    PORTAL_METHOD=""
+    INTERNET_ALREADY_OPEN=0
+    FALLBACK_URL=""
+    probe_one "http://198.51.100.25/check?token=must-not-leak" || true
+    return 0
+  fi
+  PORTAL_URL="$TEST_PORTAL_URL"
+  PORTAL_SOURCE="http://captive.apple.com/hotspot-detect.html"
+  PORTAL_METHOD="fixture-portal"
+  INTERNET_ALREADY_OPEN=0
+  FALLBACK_URL=""
+  PROBE_COUNT=1
+}
+
+# curl is a fixture writer. It records argv and never contacts a network.
+TEST_CURL_ARGS_FILE="$TMP_ROOT/curl-args.txt"
+TEST_CURL_MODE="domain-302"
+curl() {
+  local body_file="" headers_file="" target arg
+  local -a args
+  args=("$@")
+  target="${args[-1]}"
+  print -- "__CALL__" >>"$TEST_CURL_ARGS_FILE"
+  print -rl -- "$@" >>"$TEST_CURL_ARGS_FILE"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -o) body_file="$2"; shift 2 ;;
+      -D) headers_file="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  if [[ "$TEST_CURL_MODE" == "connect-fail" ]]; then
+    print -r -- "curl: (7) Failed to connect" >&2
+    return 7
+  fi
+  if [[ "$TEST_CURL_MODE" == "domain-302" ]]; then
+    print -r -- "<html>redirect response</html>" >"$body_file"
+    print -r -- "HTTP/1.1 302 Found
+Location: http://portal.example/from-302?ticket=secret-302
+" >"$headers_file"
+    print -- "302|0.001|0.002|0.003|29|http://portal.example/from-302?ticket=secret-302"
+    return 0
+  fi
+  if [[ "$TEST_CURL_MODE" == "pipe-302" ]]; then
+    print -r -- "<html>redirect response</html>" >"$body_file"
+    print -r -- "HTTP/1.1 302 Found" >"$headers_file"
+    print -- "302|0.001|0.002|0.003|29|http://portal.example/from-302?ticket=a|b|c|123456"
+    return 0
+  fi
+  if [[ "$TEST_CURL_MODE" == "public-ip-301" ]]; then
+    print -r -- "HTTP/1.1 301 Moved Permanently" >"$headers_file"
+    print -r -- "<html>https upgrade</html>" >"$body_file"
+    print -- "301|0.001|0.002|0.003|24|https://1.1.1.1/"
+    return 0
+  fi
+  if [[ "$TEST_CURL_MODE" == "ip-meta" ]]; then
+    print -r -- '<meta http-equiv="refresh" content="0; url=http://portal.example/from-ip?ticket=secret-ip">' >"$body_file"
+    print -r -- "HTTP/1.1 200 OK" >"$headers_file"
+    print -- "200|0.001|0.002|0.003|93|"
+    return 0
+  fi
+  print -r -- "unexpected curl fixture target: $target" >&2
+  return 99
+}
+
+# A hostname 302 and an IP response both use the local SOCKS transport.
+EVIDENCE_DIR="$TMP_ROOT/probe-evidence"
+mkdir -m 700 -p "$EVIDENCE_DIR"
+WIFI_DEVICE="en0"
+TRANSPORT_PORT="32145"
+: >"$RUN_LOG"
+: >"$TEST_CURL_ARGS_FILE"
+PROBE_COUNT=0
+PROBE_RESPONSES=0
+PROBE_DNS_FAILURES=0
+PROBE_CONNECT_FAILURES=0
+PROBE_TIMEOUTS=0
+PORTAL_URL=""
+INTERNET_ALREADY_OPEN=0
+if ! probe_one "http://captive-probe.example/check?ticket=raw-domain"; then
+  fail "domain 302 probe should succeed through transport fixture"
+fi
+assert_equal "http://portal.example/from-302?ticket=secret-302" "$PORTAL_URL" "domain 302 detection"
+expected_proxy="socks5h://127.0.0.1:$TRANSPORT_PORT"
+awk -v expected="$expected_proxy" '
+  $0 == "-q" { quiet=NR }
+  $0 == "--proxy" && getline && $0 == expected { proxy=NR }
+  $0 == "--noproxy" && getline && $0 == "" { no_proxy=NR }
+  END { exit !(quiet && proxy > quiet && no_proxy > proxy) }
+' "$TEST_CURL_ARGS_FILE" || fail "probe curl must use -q, the loopback SOCKS proxy, and empty --noproxy"
+grep -Fxq -- "$expected_proxy" "$TEST_CURL_ARGS_FILE" || fail "probe curl should use the socks5h transport proxy"
+if grep -F "raw-domain" "$RUN_LOG" >/dev/null || grep -F "secret-302" "$RUN_LOG" >/dev/null; then
+  fail "query values must not enter the shareable log"
+fi
+
+# Redirect URLs may contain '|'; fixed fields must not shift or leak query data.
+: >"$TEST_CURL_ARGS_FILE"
+TEST_CURL_MODE="pipe-302"
+PORTAL_URL=""
+probe_one "http://captive-probe.example/pipe" || true
+assert_equal "http://portal.example/from-302?ticket=a|b|c|123456" "$PORTAL_URL" "pipe-containing redirect URL"
+if grep -F "123456" "$RUN_LOG" >/dev/null; then
+  fail "pipe-containing query must not enter the shareable log"
+fi
+
+: >"$TEST_CURL_ARGS_FILE"
+TEST_CURL_MODE="ip-meta"
+PORTAL_URL=""
+if ! probe_one "http://198.51.100.9/check?ticket=raw-ip"; then
+  fail "IP body redirect probe should succeed through transport fixture"
+fi
+assert_equal "http://portal.example/from-ip?ticket=secret-ip" "$PORTAL_URL" "IP body redirect detection"
+if grep -F "raw-ip" "$RUN_LOG" >/dev/null || grep -F "secret-ip" "$RUN_LOG" >/dev/null; then
+  fail "IP response query values must not enter the shareable log"
+fi
+
+# An ordinary public-IP HTTPS upgrade is not a captive portal redirect.
+: >"$TEST_CURL_ARGS_FILE"
+TEST_CURL_MODE="public-ip-301"
+PORTAL_URL=""
+probe_one "http://1.1.1.1/" || true
+assert_equal "" "$PORTAL_URL" "public IP HTTPS upgrade must not become a portal"
+
+: >"$TEST_CURL_ARGS_FILE"
+TEST_CURL_MODE="connect-fail"
+PORTAL_URL=""
+INTERNET_ALREADY_OPEN=0
+if probe_one "http://captive-probe.example/fail?ticket=raw-failure"; then
+  fail "connection failure must not count as a successful probe"
+fi
+assert_equal "" "$PORTAL_URL" "failed connection should not set a portal"
+assert_equal "0" "$INTERNET_ALREADY_OPEN" "failed connection should not report internet access"
+
+# A missing/unsafe transport disables probing instead of falling back to curl.
+: >"$TEST_CURL_ARGS_FILE"
+TRANSPORT_PORT=""
+if probe_one "http://198.51.100.10/check?ticket=raw-disabled"; then
+  fail "probe should reject an unavailable transport"
+fi
+assert_equal "0" "$(awk '/^__CALL__$/ {n++} END {print n+0}' "$TEST_CURL_ARGS_FILE")" "disabled transport must not issue bare curl"
+
+cat >"$TMP_ROOT/preserve-proxy-snapshot.zsh" <<'EOF'
+WIFI_SERVICE='Wi-Fi'
+snapshot_device='en0'
+snapshot_preserves_proxy=1
+dns_auto=1
+dns_servers=()
+web_enabled=Yes
+web_server=proxy.example
+web_port=8080
+secure_enabled=Yes
+secure_server=proxy.example
+secure_port=8080
+socks_enabled=No
+socks_server=
+socks_port=
+pac_enabled=No
+pac_url=
+discovery_enabled=Off
+EOF
+
+assert_proxy_restore_skipped() {
+  local action description
+  for action in "${TEST_SUDO_RUN_ACTIONS[@]}"; do
+    description="${action%%|*}"
+    case "$description" in
+      restore-web-*|restore-secure-*|restore-socks-*|restore-pac-*)
+        fail "proxy-preserving snapshot should skip proxy restoration: $action"
+        ;;
+    esac
+  done
+}
+
+# Both automatic and CLI manual restore must honor the new proxy-preserving
+# snapshot marker, while a legacy snapshot without the marker still restores
+# its saved proxy values.
+WIFI_SERVICE="Wi-Fi"
+WIFI_DEVICE="en0"
+DRY_RUN=1
+LAST_STATE_FILE="$TMP_ROOT/preserve-proxy-snapshot.zsh"
+TEST_SUDO_RUN_ACTIONS=()
+restore_network automatic
+assert_proxy_restore_skipped
+[[ "${TEST_SUDO_RUN_ACTIONS[*]}" == *"restore-dns-automatic|"* ]] || fail "proxy-preserving automatic restore should still restore DNS"
+
+STATE_DIR="$TMP_ROOT/state/manual-preserved"
+mkdir -p "$STATE_DIR"
+cp "$TMP_ROOT/preserve-proxy-snapshot.zsh" "$STATE_DIR/preserved.zsh"
+TEST_SUDO_RUN_ACTIONS=()
+reset_main_state
+main --restore --dry-run >/dev/null
+assert_proxy_restore_skipped
+[[ "${TEST_SUDO_RUN_ACTIONS[*]}" == *"restore-dns-automatic|"* ]] || fail "proxy-preserving manual restore should still restore DNS"
+
+STATE_DIR="$TMP_ROOT/state/manual-legacy"
+mkdir -p "$STATE_DIR"
+cp "$TMP_ROOT/proxy-enabled.zsh" "$STATE_DIR/legacy.zsh"
+TEST_SUDO_RUN_ACTIONS=()
+reset_main_state
+main --restore --dry-run >/dev/null
+[[ "${TEST_SUDO_RUN_ACTIONS[*]}" == *"restore-web-state|networksetup -setwebproxystate Wi-Fi on"* ]] || fail "legacy snapshot should continue restoring its proxy state"
+
+# Explicit repair with an isolated browser must preserve system proxy toggles
+# while retaining the DNS and DHCP repair actions.
+TEST_SUDO_RUN_ACTIONS=()
+TEST_ISOLATION_BROWSER_AVAILABLE=1
+REPAIR_PRESERVE_PROXY=0
+DRY_RUN=0
+DO_OPEN=1
+DO_REPAIR=0
+DO_RESTORE=0
+FORCE_DEEP=0
+REPAIR_PERFORMED=0
+AUTO_RESTORE_ALLOWED=1
+reset_main_state
+main --repair --dry-run --no-auto-restore >/dev/null
+[[ "${TEST_SUDO_RUN_ACTIONS[*]}" == *"reset-dns-automatic|networksetup -setdnsservers Wi-Fi Empty"* ]] || fail "explicit repair should still include DNS repair"
+[[ "${TEST_SUDO_RUN_ACTIONS[*]}" == *"renew-dhcp|scutil --renew en0"* ]] || fail "explicit repair should still renew the Wi-Fi service"
+for action in "${TEST_SUDO_RUN_ACTIONS[@]}"; do
+  description="${action%%|*}"
+  case "$description" in
+    disable-http-proxy|disable-https-proxy|disable-socks-proxy|disable-pac|disable-proxy-autodiscovery)
+      fail "repair with an isolated browser must preserve system proxy settings: $action"
+      ;;
+  esac
+done
+[[ "${TEST_SUDO_RUN_ACTIONS[*]}" != *"restart-captive-agent|"* ]] || fail "repair with an isolated browser must not restart captive-agent"
+
+# Explicit repair remains available when no isolated browser is installed.
+TEST_SUDO_RUN_ACTIONS=()
+TEST_ISOLATION_BROWSER_AVAILABLE=0
+REPAIR_PRESERVE_PROXY=0
+DO_OPEN=1
+REPAIR_PERFORMED=0
+reset_main_state
+main --repair --dry-run --no-auto-restore --no-open >/dev/null
+[[ "${TEST_SUDO_RUN_ACTIONS[*]}" == *"disable-http-proxy|networksetup -setwebproxystate Wi-Fi off"* ]] || fail "repair without an isolated browser should retain the proxy fallback"
+[[ "${TEST_SUDO_RUN_ACTIONS[*]}" == *"restart-captive-agent|launchctl kickstart -k system/com.apple.captiveagent"* ]] || fail "repair without an isolated browser should retain captive-agent restart"
+
+# A fresh default run must use one isolated transport command without
+# changing system networking settings.
+assert_equal "Enabled: Yes" "$(networksetup -getwebproxy Wi-Fi)" "mocked starting proxy state"
+assert_equal "192.0.2.53" "$(networksetup -getdnsservers Wi-Fi)" "mocked starting DNS state"
+TEST_SYSTEM_OPEN_URLS=()
+TEST_SUDO_RUN_ACTIONS=()
+TEST_NETWORKSETUP_CALLS=()
+TEST_IPCONFIG_CALLS=()
+TEST_SCUTIL_CALLS=()
+TEST_SUDO_CALLS=()
+TEST_TRANSPORT_COMMANDS=()
+TEST_TRANSPORT_START_CALLS=0
+TEST_TRANSPORT_STOP_CALLS=0
+TEST_WAIT_FOR_ACCESS_CALLS=0
+TEST_REPAIR_CALLS=0
+TEST_ISOLATION_BROWSER_AVAILABLE=1
+TEST_TRANSPORT_START_MODE="ready"
+TEST_BROWSER_STATE="loaded"
+TEST_ACCESS_STATE="verified"
+TEST_QUICK_DETECT_MODE="portal"
+repair_network() { TEST_REPAIR_CALLS=$((TEST_REPAIR_CALLS + 1)); }
+reset_main_state
+if main >"$TMP_ROOT/main-loaded.stdout"; then
+  MAIN_STATUS=0
+else
+  MAIN_STATUS=$?
+fi
+assert_equal "0" "$MAIN_STATUS" "verified access exit status"
+assert_equal "0" "$TEST_REPAIR_CALLS" "default auth must not invoke repair"
+assert_equal "0" "${#TEST_SUDO_RUN_ACTIONS[@]}" "default auth must not issue privileged network writes"
+assert_equal "1" "$OPEN_TARGET_LAUNCHED" "default auth should launch the isolated portal"
+assert_equal "loaded" "$BROWSER_STATE" "loaded browser state"
+assert_equal "1" "${#TEST_TRANSPORT_COMMANDS[@]}" "one isolated browser command per run"
+assert_equal "$TMP_ROOT/mock-chromium|$TEST_PORTAL_URL" "${TEST_TRANSPORT_COMMANDS[1]}" "browser command arguments"
+assert_equal "1" "$TEST_WAIT_FOR_ACCESS_CALLS" "access wait after browser command"
+assert_equal "0" "${#TEST_SYSTEM_OPEN_URLS[@]}" "portal should not open in the system browser"
+assert_equal "1" "$TEST_TRANSPORT_STOP_CALLS" "owner must close its transport exactly once"
+for command_call in "${TEST_NETWORKSETUP_CALLS[@]}"; do
+  [[ "$command_call" != *"-set"* ]] || fail "default auth must not change networksetup state: $command_call"
+done
+for command_call in "${TEST_IPCONFIG_CALLS[@]}"; do
+  [[ "$command_call" != set\ * && "$command_call" != removeServiceWithId\ * ]] || fail "default auth must not change DHCP state: $command_call"
+done
+for command_call in "${TEST_SCUTIL_CALLS[@]}"; do
+  [[ "$command_call" != --renew* ]] || fail "default auth must not renew DHCP state: $command_call"
+done
+assert_equal "0" "${#TEST_SUDO_CALLS[@]}" "default auth must not request administrator access"
+
+# Diagnose must not open a browser or change system networking.
+TEST_TRANSPORT_COMMANDS=()
+TEST_TRANSPORT_START_CALLS=0
+TEST_TRANSPORT_STOP_CALLS=0
+TEST_WAIT_FOR_ACCESS_CALLS=0
+TEST_SUDO_RUN_ACTIONS=()
+TEST_NETWORKSETUP_CALLS=()
+TEST_IPCONFIG_CALLS=()
+TEST_SCUTIL_CALLS=()
+TEST_SUDO_CALLS=()
+TEST_BROWSER_STATE="loaded"
+reset_main_state
+if main --diagnose >"$TMP_ROOT/main-diagnose.stdout"; then
+  MAIN_STATUS=0
+else
+  MAIN_STATUS=$?
+fi
+assert_equal "0" "$MAIN_STATUS" "diagnose exit status"
+assert_equal "0" "$OPEN_TARGET_LAUNCHED" "diagnose must not launch a browser"
+assert_equal "0" "${#TEST_TRANSPORT_COMMANDS[@]}" "diagnose must not run transport command"
+assert_equal "0" "${#TEST_SUDO_RUN_ACTIONS[@]}" "diagnose must not issue privileged writes"
+assert_equal "0" "${#TEST_SUDO_CALLS[@]}" "diagnose must not request administrator access"
+for command_call in "${TEST_NETWORKSETUP_CALLS[@]}"; do
+  [[ "$command_call" != *"-set"* ]] || fail "diagnose must not change networksetup state: $command_call"
+done
+for command_call in "${TEST_IPCONFIG_CALLS[@]}"; do
+  [[ "$command_call" != set\ * && "$command_call" != removeServiceWithId\ * ]] || fail "diagnose must not change DHCP state: $command_call"
+done
+for command_call in "${TEST_SCUTIL_CALLS[@]}"; do
+  [[ "$command_call" != --renew* ]] || fail "diagnose must not renew DHCP state: $command_call"
+done
+
+# Startup timeout and unsafe-port states must leave probes disabled, with no
+# fallback to a direct curl call.
+for failed_start_mode in timeout unsafe; do
+  TEST_TRANSPORT_START_MODE="$failed_start_mode"
+  TEST_TRANSPORT_START_CALLS=0
+  TEST_TRANSPORT_STOP_CALLS=0
+  TEST_TRANSPORT_COMMANDS=()
+  TEST_CURL_MODE="domain-302"
+  : >"$TEST_CURL_ARGS_FILE"
+  TEST_QUICK_DETECT_MODE="unavailable"
+  reset_main_state
+  main >"$TMP_ROOT/main-$failed_start_mode.stdout" || true
+  assert_equal "0" "$(awk '/^__CALL__$/ {n++} END {print n+0}' "$TEST_CURL_ARGS_FILE")" "$failed_start_mode transport must not fall back to bare curl"
+  (( TEST_TRANSPORT_START_CALLS >= 1 )) || fail "$failed_start_mode transport start mock was not called"
+  (( TEST_TRANSPORT_STOP_CALLS >= 1 )) || fail "$failed_start_mode transport should be cleaned up"
+  assert_equal "0" "${#TEST_TRANSPORT_COMMANDS[@]}" "$failed_start_mode transport must not launch a browser"
+done
+
+# A launched browser without a confirmed page load is an error, not success.
+TEST_TRANSPORT_START_MODE="ready"
+TEST_BROWSER_STATE="unconfirmed"
+TEST_ACCESS_STATE="timeout"
+TEST_QUICK_DETECT_MODE="portal"
+TEST_TRANSPORT_COMMANDS=()
+TEST_TRANSPORT_START_CALLS=0
+TEST_TRANSPORT_STOP_CALLS=0
+TEST_WAIT_FOR_ACCESS_CALLS=0
+reset_main_state
+if main >"$TMP_ROOT/main-unconfirmed.stdout"; then
+  MAIN_STATUS=0
+else
+  MAIN_STATUS=$?
+fi
+assert_equal "2" "$MAIN_STATUS" "unconfirmed browser state exit status"
+assert_equal "unconfirmed" "$BROWSER_STATE" "unconfirmed browser state"
+assert_equal "1" "$OPEN_TARGET_LAUNCHED" "unconfirmed session did start a browser process"
+if grep -Ei 'portal-opened|status=success|认证页面已打开' "$RUN_LOG" "$TMP_ROOT/main-unconfirmed.stdout" >/dev/null; then
+  fail "unconfirmed browser state must not report portal-opened or success"
+fi
+
+python3 -IB "$ROOT/tests/test_transport.py" -v
+print -- "PASS: wifi-fix shell assertions=$TEST_ASSERTIONS"

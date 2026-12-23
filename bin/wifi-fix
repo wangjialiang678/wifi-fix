@@ -1,7 +1,15 @@
 #!/bin/zsh
 set -u
 
-VERSION="1.2.0"
+VERSION="1.3.1"
+WIFI_TRANSPORT="${${(%):-%x}:A:h}/wifi_transport.py"
+TRANSPORT_PORT=""
+TRANSPORT_PID=""
+BROWSER_STATE=none
+BROWSER_DETAIL=""
+DIAG_COLLECTED=0
+ACCESS_STATE=unconfirmed
+NETWORK_READY=0
 SCRIPT_NAME="${0:t}"
 LOG_ROOT="${WIFI_FIX_LOG_ROOT:-$HOME/Library/Logs/wifi-fix}"
 STATE_DIR="${WIFI_FIX_STATE_DIR:-$HOME/.local/share/wifi-fix/network-state}"
@@ -14,8 +22,8 @@ DO_OPEN=1
 DO_REPAIR=0
 DO_RESTORE=0
 FORCE_DEEP=0
+DIAGNOSE_ONLY=0
 DRY_RUN=0
-AUTO_REPAIR_ALLOWED=1
 AUTO_RESTORE_ALLOWED=1
 AUTH_WAIT_SECONDS="${WIFI_FIX_AUTH_WAIT_SECONDS:-180}"
 VERBOSE=0
@@ -41,8 +49,9 @@ CAPTIVE_PROXY_CONFLICT=0
 CAPTIVE_ASSISTANT_LAUNCHED=0
 OPEN_TARGET_LAUNCHED=0
 REPAIR_PERFORMED=0
+REPAIR_PENDING=0
+REPAIR_PRESERVE_PROXY=0
 RESTORE_COMPLETED=0
-AUTH_WAIT_INTERRUPTED=0
 ACTION_FAILURES=0
 
 usage() {
@@ -52,20 +61,20 @@ Usage:
 
 Finds and opens the login page for hotel, airport, and cafe Wi-Fi on macOS.
 
-  wifi-fix              Detect first; automatically repairs once if needed.
-  wifi-fix --repair     Back up settings, reset DNS/proxies, renew DHCP, retry.
+  wifi-fix              Detect and open the portal without changing network settings.
+  wifi-fix --repair     Back up Wi-Fi settings, reset DNS, and renew DHCP.
   wifi-fix --diagnose   Do not open a browser; collect full diagnostics.
   wifi-fix --restore    Restore DNS/proxy settings from the latest repair backup.
 
 Options:
-  --repair              Full captive-portal repair before detection.
+  --repair              Repair Wi-Fi before detection. May reset proxies if no isolated browser is available.
   --restore             Restore the latest DNS/proxy backup and exit.
   --diagnose            Force deep diagnostics and do not open a browser.
   --deep                Force deep diagnostics after normal detection.
   --no-open             Do not open a browser.
   --url URL             Add a custom HTTP probe URL.
   --dry-run             Show changes without applying them.
-  --no-auto-repair      Never change settings unless --repair is supplied.
+  --no-auto-repair      Accepted for compatibility. Detection is read-only by default.
   --no-auto-restore     Keep repaired settings until wifi-fix --restore.
   --verbose             Print detailed diagnostics while running.
   --help                Show this help.
@@ -94,8 +103,9 @@ log() {
 status_message() {
   local code="$1"
   shift
-  print -r -- "$*"
-  log "INFO" "USER_STATUS code=$code"
+  local message="$*"
+  print -r -- "$message"
+  log "INFO" "USER_STATUS code=$code message=$message"
 }
 
 die() {
@@ -118,13 +128,14 @@ parse_args() {
       --repair) DO_REPAIR=1 ;;
       --restore) DO_RESTORE=1 ;;
       --diagnose)
+        DIAGNOSE_ONLY=1
         FORCE_DEEP=1
         DO_OPEN=0
         ;;
       --deep) FORCE_DEEP=1 ;;
       --no-open) DO_OPEN=0 ;;
       --dry-run) DRY_RUN=1 ;;
-      --no-auto-repair) AUTO_REPAIR_ALLOWED=0 ;;
+      --no-auto-repair) ;; # Compatibility with existing shortcuts.
       --no-auto-restore) AUTO_RESTORE_ALLOWED=0 ;;
       --verbose) VERBOSE=1 ;;
       --url)
@@ -154,6 +165,7 @@ parse_args() {
 }
 
 ensure_paths() {
+  umask 077
   mkdir -p "$LOG_ROOT/runs" "$STATE_DIR" "$EVIDENCE_DIR"
   chmod 700 "$LOG_ROOT" "$LOG_ROOT/runs" "$STATE_DIR" "$EVIDENCE_DIR" 2>/dev/null || true
   : >"$RUN_LOG"
@@ -241,6 +253,20 @@ default_route_interface() {
   command_output route -n get default | awk '/interface:/ { print $2; exit }'
 }
 
+primary_network_interface() {
+  local family configuration interface primary=""
+  for family in IPv4 IPv6; do
+    configuration="$(scutil 2>/dev/null <<<"show State:/Network/Global/$family")" || continue
+    interface="$(print -r -- "$configuration" | awk '$1 == "PrimaryInterface" && $2 == ":" && $3 ~ /^[[:alnum:]_]+$/ && NF == 3 { print $3; exit }')"
+    [[ -n "$interface" ]] || continue
+    # macOS can select either family's primary service for the default proxy.
+    [[ -z "$primary" || "$primary" == "$interface" ]] || return 1
+    primary="$interface"
+  done
+  [[ -n "$primary" ]] || return 1
+  print -r -- "$primary"
+}
+
 dhcp_packet() {
   command_output ipconfig getpacket "$WIFI_DEVICE"
 }
@@ -263,21 +289,18 @@ network_fingerprint() {
 }
 
 redact_url() {
-  print -r -- "$1" | sed -E \
-    -e 's#(https?://)[^/@]+@#\1<redacted>@#' \
-    -e 's#([?&][^=&#]+)=([^&#]*)#\1=<redacted>#g'
-}
-
-sanitize_proxy_value() {
-  print -r -- "$1" | sed -E \
-    -e 's#([[:alpha:]][[:alnum:]+.-]*://)[^/@]+@#\1<redacted>@#' \
-    -e 's#([?&][^=&#]+)=([^&#]*)#\1=<redacted>#g'
+  print -r -- "$1" | perl -pe '
+    s{(https?://)[^/?#]*@}{$1<redacted>@};
+    s{([?#]).*$}{$1 . "<redacted>"}e;
+  '
 }
 
 url_host() {
   local value="${1#*://}"
-  value="${value#*@}"
   value="${value%%/*}"
+  value="${value%%\?*}"
+  value="${value%%\#*}"
+  value="${value##*@}"
   value="${value%%:*}"
   print -r -- "${value:l}"
 }
@@ -289,9 +312,14 @@ is_usable_portal_url() {
     http://*|https://*) ;;
     *) return 1 ;;
   esac
+  [[ "$url" != *[[:space:][:cntrl:]]* && "$url" != *\\* ]] || return 1
+  local authority="${url#*://}"
+  authority="${authority%%[/?#]*}"
+  [[ -n "$authority" && "$authority" != *@* ]] || return 1
   host="$(url_host "$url")"
+  [[ "$host" == [[:alnum:]]* && "$host" != (198.18.*|198.19.*|127.*|localhost|0.0.0.0) ]] || return 1
   case "$host" in
-    captive.apple.com|www.apple.com|neverssl.com|www.neverssl.com|httpforever.com|www.httpforever.com|one.one.one.one|cloudflare.com|www.cloudflare.com|dns.google|www.google.com)
+    captive.apple.com|www.apple.com|neverssl.com|www.neverssl.com|httpforever.com|www.httpforever.com|one.one.one.one|cloudflare.com|www.cloudflare.com|dns.google|www.google.com|1.1.1.1|1.0.0.1|8.8.8.8|8.8.4.4)
       return 1
       ;;
   esac
@@ -317,41 +345,14 @@ proxy_summary() {
   enabled="$(print -r -- "$output" | awk -F': ' '/^Enabled:/ { print $2; exit }')"
   server="$(print -r -- "$output" | awk -F': ' '/^Server:/ { print $2; exit }')"
   port="$(print -r -- "$output" | awk -F': ' '/^Port:/ { print $2; exit }')"
-  [[ -n "$server" ]] || server="-"
-  [[ -n "$port" && "$port" != "0" ]] || port="-"
+  [[ -n "$server" && "$server" != *[^a-zA-Z0-9.:-]* ]] || server="-"
+  [[ "$port" == <1-65535> ]] || port="-"
   print -r -- "$label=${enabled:-No}:$server:$port"
 }
 
-proxy_endpoint() {
-  local option="$1"
-  local output enabled server port
-  output="$(command_output networksetup "$option" "$WIFI_SERVICE")"
-  enabled="$(print -r -- "$output" | awk -F': ' '/^Enabled:/ { print $2; exit }')"
-  server="$(print -r -- "$output" | awk -F': ' '/^Server:/ { print $2; exit }')"
-  port="$(print -r -- "$output" | awk -F': ' '/^Port:/ { print $2; exit }')"
-  [[ "$enabled" == "Yes" && -n "$server" && -n "$port" && "$port" != "0" ]] || return 1
-  print -r -- "$server|$port"
-}
-
-system_proxy_enabled() {
-  local option output
-  for option in -getwebproxy -getsecurewebproxy -getsocksfirewallproxy -getautoproxyurl; do
-    output="$(command_output networksetup "$option" "$WIFI_SERVICE")"
-    [[ "$output" == *"Enabled: Yes"* ]] && return 0
-  done
-  output="$(command_output networksetup -getproxyautodiscovery "$WIFI_SERVICE")"
-  [[ "$output" == *"Auto Proxy Discovery: On"* ]]
-}
-
-custom_dns_configured() {
-  local output
-  output="$(configured_dns)"
-  [[ -n "$output" && "$output" != *"There aren't any DNS Servers set"* ]]
-}
-
 log_snapshot() {
-  local dns_config dns_dhcp dns_effective proxies env_pairs name value
-  local vpn_lines utuns endpoint host port health
+  local dns_config dns_dhcp dns_effective proxies env_pairs name
+  local vpn_lines utuns
 
   dns_config="$(configured_dns | paste -sd, -)"
   [[ "$dns_config" == *"There aren't any DNS Servers set"* ]] && dns_config="automatic"
@@ -359,7 +360,7 @@ log_snapshot() {
   dns_effective="$(effective_dns)"
   proxies="$(proxy_summary HTTP -getwebproxy) $(proxy_summary HTTPS -getsecurewebproxy) $(proxy_summary SOCKS -getsocksfirewallproxy)"
 
-  log "INFO" "SYSTEM version=$VERSION macos=$(sw_vers -productVersion) service=$WIFI_SERVICE device=$WIFI_DEVICE"
+  log "INFO" "SYSTEM version=$VERSION macos=$(sw_vers -productVersion) device=$WIFI_DEVICE"
   log "INFO" "NETWORK ssid=$(current_ssid) ip=$(current_ipv4) mask=$(dhcp_option subnet_mask) router=$(current_router) default_if=$(default_route_interface)"
   log "INFO" "DHCP server=$(dhcp_option server_identifier) dns=${dns_dhcp:-none} lease=$(dhcp_option lease_time)"
   log "INFO" "DNS configured=${dns_config:-none} effective=${dns_effective:-none}"
@@ -367,8 +368,7 @@ log_snapshot() {
 
   env_pairs=()
   for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy; do
-    value="${(P)name:-}"
-    [[ -n "$value" ]] && env_pairs+=("$name=$(sanitize_proxy_value "$value")")
+    (( ${+parameters[$name]} )) && env_pairs+=("$name=set")
   done
   if [[ ${#env_pairs[@]} -gt 0 ]]; then
     log "INFO" "ENV_PROXY ${(j: :)env_pairs}"
@@ -376,17 +376,7 @@ log_snapshot() {
     log "INFO" "ENV_PROXY none"
   fi
 
-  endpoint="$(proxy_endpoint -getwebproxy || true)"
-  if [[ -n "$endpoint" ]]; then
-    host="${endpoint%%|*}"
-    port="${endpoint#*|}"
-    if nc -G 1 -z "$host" "$port" >/dev/null 2>&1; then health="listening"; else health="unreachable"; fi
-    log "INFO" "PROXY_ENDPOINT http=$host:$port status=$health"
-  fi
-
-  vpn_lines="$(command_output scutil --nc list | grep '(Connected)' | sed -E \
-    -e 's/^[[:space:]]+//' \
-    -e 's/[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}/<id>/g' | paste -sd';' -)"
+  vpn_lines="$(command_output scutil --nc list | awk '/\(Connected\)/ {n++} END { print n+0 }')"
   utuns="$(command_output ifconfig | awk -F: '/^utun[0-9]+:/ { print $1 }' | paste -sd, -)"
   log "INFO" "TUN interfaces=${utuns:-none} connected_services=${vpn_lines:-none}"
 }
@@ -429,7 +419,7 @@ classify_failure() {
   local error_text="$2"
   case "$code" in
     6) print -- "dns" ;;
-    7) print -- "connect" ;;
+    7|97) print -- "connect" ;;
     28)
       if [[ "$error_text" == *"Resolving timed out"* ]]; then
         print -- "dns-timeout"
@@ -446,9 +436,10 @@ classify_failure() {
 probe_urls() {
   local router
   router="$(current_router)"
-  print -- "http://captive.apple.com/hotspot-detect.html"
+  # Literal IPv4 probes still work when every resolver path is intercepted.
   print -- "http://8.8.8.8/"
   print -- "http://1.1.1.1/"
+  print -- "http://captive.apple.com/hotspot-detect.html"
   print -- "http://neverssl.com/"
   print -- "http://httpforever.com/"
   if [[ -n "$router" ]]; then
@@ -456,13 +447,17 @@ probe_urls() {
     print -- "http://$router/login.html"
   fi
   local url
-  for url in "${CUSTOM_URLS[@]}"; do print -- "$url"; done
+  for url in "${CUSTOM_URLS[@]}"; do
+    if [[ "$url" == http://* && "$url" != *[[:cntrl:][:space:]]* && "${${url#*://}%%[/?#]*}" != *@* ]]; then
+      print -r -- "$url"
+    fi
+  done
 }
 
 probe_one() {
   local url="$1"
-  local index body headers errors output rc parts http_code redirect remote_ip
-  local time_dns time_connect time_total bytes content_type checksum body_result method candidate
+  local index body headers errors output rc parts http_code redirect
+  local time_dns time_connect time_total bytes checksum body_result method candidate
   local safe_url safe_redirect error_text stage
 
   PROBE_COUNT=$((PROBE_COUNT + 1))
@@ -476,21 +471,25 @@ probe_one() {
 
   rc=0
   output="$(
-    curl --noproxy '*' --ipv4 -sS \
+    transport_curl \
       -o "$body" -D "$headers" \
-      -w '%{http_code}|%{redirect_url}|%{remote_ip}|%{time_namelookup}|%{time_connect}|%{time_total}|%{size_download}|%{content_type}' \
-      --connect-timeout 4 --max-time 6 "$url" 2>"$errors"
+      -w '%{http_code}|%{time_namelookup}|%{time_connect}|%{time_total}|%{size_download}|%{redirect_url}' \
+      --connect-timeout 9 --max-time 11 -- "$url" 2>"$errors"
   )" || rc=$?
 
   parts=("${(@s:|:)output}")
   http_code="${parts[1]:-000}"
-  redirect="${parts[2]:-}"
-  remote_ip="${parts[3]:-none}"
-  time_dns="${parts[4]:-0}"
-  time_connect="${parts[5]:-0}"
-  time_total="${parts[6]:-0}"
-  bytes="${parts[7]:-0}"
-  content_type="${parts[8]:-unknown}"
+  time_dns="${parts[2]:-0}"
+  time_connect="${parts[3]:-0}"
+  time_total="${parts[4]:-0}"
+  bytes="${parts[5]:-0}"
+  redirect="${(j:|:)parts[6,-1]}"
+  # Never log server-controlled text as timing, response metadata or byte counts.
+  [[ "$http_code" == [0-9][0-9][0-9] ]] || http_code=000
+  [[ "$time_dns" != *[^0-9.]* ]] || time_dns=0
+  [[ "$time_connect" != *[^0-9.]* ]] || time_connect=0
+  [[ "$time_total" != *[^0-9.]* ]] || time_total=0
+  [[ "$bytes" == <-> ]] || bytes=0
   checksum="$(cksum "$body" | awk '{ print $1 ":" $2 }')"
   safe_url="$(redact_url "$url")"
 
@@ -502,22 +501,21 @@ probe_one() {
       connect*) PROBE_CONNECT_FAILURES=$((PROBE_CONNECT_FAILURES + 1)) ;;
     esac
     [[ "$stage" == *timeout ]] && PROBE_TIMEOUTS=$((PROBE_TIMEOUTS + 1))
-    log "WARN" "PROBE source=$safe_url result=failed stage=$stage curl=$rc dns=${time_dns}s connect=${time_connect}s total=${time_total}s error=$error_text"
+    log "WARN" "PROBE source=$safe_url result=failed stage=$stage curl=$rc dns=${time_dns}s connect=${time_connect}s total=${time_total}s"
     return 1
   fi
 
   PROBE_RESPONSES=$((PROBE_RESPONSES + 1))
-  log "INFO" "PROBE source=$safe_url result=response http=$http_code remote=$remote_ip dns=${time_dns}s connect=${time_connect}s total=${time_total}s bytes=$bytes type=${content_type:-unknown} body=$checksum"
+  log "INFO" "PROBE source=$safe_url result=response http=$http_code via=bound-socks5 connect=${time_connect}s total=${time_total}s bytes=$bytes body=$checksum"
 
-  if [[ "$url" == "http://captive.apple.com/hotspot-detect.html" ]] &&
-     grep -q "Success" "$body" &&
-     [[ "$bytes" -lt 256 ]]; then
+  if [[ "$url" == "http://captive.apple.com/hotspot-detect.html" && "$http_code" == 200 && "$bytes" -lt 256 ]] &&
+     apple_success <"$body" && secure_internet_open; then
     INTERNET_ALREADY_OPEN=1
-    log "INFO" "DETECTION internet=already-open source=apple-success"
+    log "INFO" "DETECTION internet=already-open source=apple-http-and-https"
     return 0
   fi
 
-  if [[ -n "$redirect" ]] && is_usable_portal_url "$redirect"; then
+  if [[ -n "$redirect" && "$redirect" != "https://${url#http://}" ]] && is_usable_portal_url "$redirect"; then
     PORTAL_URL="$redirect"
     PORTAL_SOURCE="$url"
     PORTAL_METHOD="http-$http_code"
@@ -540,40 +538,202 @@ probe_one() {
     fi
   fi
 
-  if [[ "$http_code" == "511" ]]; then
+  if [[ "$http_code" == "200" ]] && grep -Eiq '<form([[:space:]]|>)' "$body" &&
+     grep -Eiq 'password|phone|sms|portal|登录|认证' "$body"; then
+    FALLBACK_URL="$url"
+    log "INFO" "DETECTION possible-inline-form source=$safe_url"
+  elif [[ "$http_code" == "511" ]]; then
     FALLBACK_URL="$url"
     log "WARN" "DETECTION authentication-required=http-511 source=$safe_url"
-  elif [[ "$url" == "http://captive.apple.com/hotspot-detect.html" && "$http_code" == "200" ]]; then
+  elif [[ "$url" == "http://captive.apple.com/hotspot-detect.html" && "$http_code" == "200" ]] && ! apple_success <"$body"; then
     FALLBACK_URL="$url"
     log "WARN" "DETECTION interception=suspected source=apple-non-success"
   fi
 }
 
-quick_detect() {
-  log "INFO" "PHASE quick-detection"
+probe_retry_urls() {
+  # A bounded second chance for the candidates that succeeded in field logs.
+  print -- "http://8.8.8.8/"
+  print -- "http://1.1.1.1/"
+  print -- "http://captive.apple.com/hotspot-detect.html"
+  print -- "http://neverssl.com/"
+}
+
+probe_candidates() {
   local url
   while IFS= read -r url; do
     [[ -n "$url" ]] || continue
     probe_one "$url" || true
     [[ -n "$PORTAL_URL" ]] && break
     [[ "$INTERNET_ALREADY_OPEN" -eq 1 ]] && break
-  done < <(probe_urls)
+  done
+}
+
+quick_detect() {
+  log "INFO" "PHASE quick-detection"
+  local attempt=1 rounds="${WIFI_FIX_PROBE_ROUNDS:-2}"
+  [[ "$rounds" == <1-3> ]] || rounds=2
+  while (( attempt <= rounds )); do
+    if (( attempt == 1 )); then
+      probe_candidates < <(probe_urls)
+    else
+      log "INFO" "PHASE retry-detection attempt=$attempt"
+      sleep 1
+      probe_candidates < <(probe_retry_urls)
+    fi
+    [[ -n "$PORTAL_URL" || "$INTERNET_ALREADY_OPEN" -eq 1 ]] && return 0
+    attempt=$((attempt + 1))
+  done
+}
+
+find_isolation_browser() {
+  local app_dir bundle executable
+  for app_dir in /Applications "$HOME/Applications"; do
+    for bundle in 'Google Chrome' Chromium 'Brave Browser' 'Microsoft Edge'; do
+      executable="$app_dir/$bundle.app/Contents/MacOS/$bundle"
+      if [[ -x "$executable" ]]; then
+        print -r -- "$executable"
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+# The coprocess owns the listening socket, all upstreams and the one browser.
+# EOF on the private command pipe also closes the session if zsh disappears.
+transport_ready() {
+  local tag port
+  IFS=' ' read -r -t 5 -p tag port || return 1
+  [[ "$tag" == READY && "$port" == <1024-65535> ]] || return 1
+  TRANSPORT_PORT="$port"
+}
+
+start_transport() {
+  local ip server
+  local -a resolvers
+  ip="$(current_ipv4)"
+  [[ -n "$ip" && -f "$WIFI_TRANSPORT" ]] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  if [[ "$(command -v python3)" == /usr/bin/python3 ]]; then
+    xcode-select -p >/dev/null 2>&1 || return 1
+  fi
+  while IFS= read -r server; do
+    [[ -n "$server" ]] && resolvers+=("$server")
+  done < <({ dhcp_option domain_name_server; current_router; } | tr ', ' '\n')
+  coproc python3 -IBu "$WIFI_TRANSPORT" "$WIFI_DEVICE" "$ip" "${resolvers[@]}" 2>/dev/null
+  TRANSPORT_PID=$!
+  if ! transport_ready; then
+    stop_transport
+    return 1
+  fi
+  log "INFO" "TRANSPORT status=ready device=$WIFI_DEVICE dns=dhcp-then-router mode=bound-socks5"
+}
+
+stop_transport() {
+  local pid="$TRANSPORT_PID" attempt
+  TRANSPORT_PID=""
+  TRANSPORT_PORT=""
+  [[ "$pid" == <1-> ]] || return 0
+  if kill -0 "$pid" 2>/dev/null; then
+    print -rp -- STOP 2>/dev/null || true
+    for attempt in {1..60}; do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    if kill -TERM "$pid" 2>/dev/null; then
+      sleep 1
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+  fi
+  wait "$pid" 2>/dev/null || true
+}
+
+transport_curl() {
+  [[ "$TRANSPORT_PORT" == <1024-65535> ]] || return 7
+  curl -q --proxy "socks5h://127.0.0.1:$TRANSPORT_PORT" --noproxy '' \
+    --proto '=http,https' --globoff --max-filesize 1048576 -sS "$@"
+}
+
+transport_stats() {
+  local connected failed received
+  [[ -n "$TRANSPORT_PID" ]] || return 0
+  print -rp -- STATS 2>/dev/null || return 0
+  IFS=' ' read -r -t 1 -p connected failed received || return 0
+  if [[ "$connected" == <-> && "$failed" == <-> && "$received" == <-> ]]; then
+    log "INFO" "TRANSPORT connections=$connected failures=$failed downstream_bytes=$received"
+  fi
+}
+
+transport_diagnostics() {
+  local line portal_host
+  [[ "$DIAG_COLLECTED" -eq 0 ]] || return 0
+  DIAG_COLLECTED=1
+  [[ -n "$TRANSPORT_PID" ]] || return 0
+  portal_host=""
+  if [[ "$BROWSER_DETAIL" == *host=* ]]; then
+    portal_host="${BROWSER_DETAIL#*host=}"
+    portal_host="${portal_host%% *}"
+  fi
+  [[ -n "$portal_host" ]] || portal_host="$(url_host "$PORTAL_URL")"
+  if [[ -n "$portal_host" ]]; then
+    print -rp -- DIAG "$portal_host" 2>/dev/null || return 0
+  else
+    print -rp -- DIAG 2>/dev/null || return 0
+  fi
+  while IFS= read -r -t 1 -p line; do
+    [[ "$line" == END ]] && return 0
+    log "INFO" "$line"
+  done
+}
+
+transport_command() {
+  local browser="$1" url="$2" state line
+  [[ "$TRANSPORT_PORT" == <1024-65535> && "$url" != *[[:cntrl:]]* ]] || return 1
+  print -rlp -- OPEN "$browser" "$url" 2>/dev/null || return 1
+  read -r -t 6 -p state || return 1
+  [[ "$state" == started ]] || return 1
+  OPEN_TARGET_LAUNCHED=1
+  log "INFO" "OPEN status=launched mode=isolated-browser"
+  status_message "window-started" "已启动独立窗口，正在检查页面响应。"
+  BROWSER_DETAIL=""
+  if read -r -t 23 -p line; then
+    state="${line%% *}"
+    [[ "$state" == (loaded|closed|failed|unconfirmed) ]] || state=unconfirmed
+    BROWSER_STATE="$state"
+    [[ "$line" == *" "* ]] && BROWSER_DETAIL="${line#* }"
+  else
+    BROWSER_STATE=unconfirmed
+    BROWSER_DETAIL="reason=navigation-timeout"
+  fi
+  return 0
+}
+
+browser_running() {
+  local state
+  print -rp -- STATE 2>/dev/null && read -r -t 2 -p state && [[ "$state" == alive ]]
 }
 
 open_one() {
-  local url="$1"
-  local safe_url
-  safe_url="$(redact_url "$url")"
+  local url="$1" browser
   if [[ "$DO_OPEN" -eq 0 ]]; then
-    log "INFO" "OPEN skipped=true target=$safe_url"
+    log "INFO" "OPEN skipped=true"
   elif [[ "$DRY_RUN" -eq 1 ]]; then
-    log "DRY-RUN" "open $safe_url"
-  elif open "$url" >/dev/null 2>&1; then
-    OPEN_TARGET_LAUNCHED=1
-    log "INFO" "OPEN status=ok target=$safe_url"
-    status_message "portal-opened" "认证页面已打开，请在页面中完成登录。"
+    log "DRY-RUN" "open-isolated-browser via=bound-socks5"
+  elif ! browser="$(find_isolation_browser)"; then
+    log "WARN" "OPEN status=unavailable target=isolated-browser"
+    launch_captive_assistant || status_message "no-browser" "未找到可用的认证窗口。"
+  elif transport_command "$browser" "$url"; then
+    log "INFO" "PAGE status=$BROWSER_STATE${BROWSER_DETAIL:+ $BROWSER_DETAIL}"
+    case "$BROWSER_STATE" in
+      loaded) status_message "page-loaded" "主页面已加载，请在窗口中完成认证。正在等待网络放行。" ;;
+      closed) status_message "window-closed" "认证窗口已关闭。" ;;
+      failed) status_message "page-failed" "页面加载出错${BROWSER_DETAIL:+（$BROWSER_DETAIL）}。请核对网址和证书，勿忽略安全警告。" ;;
+      *) status_message "page-unconfirmed" "尚未确认页面加载。若窗口可用，请在其中完成认证。" ;;
+    esac
   else
-    log "WARN" "OPEN status=failed target=$safe_url"
+    BROWSER_STATE=failed
+    status_message "portal-open-failed" "无法启动独立认证窗口，未更改网络设置。"
   fi
 }
 
@@ -597,23 +757,6 @@ inspect_captive_agent() {
   fi
 }
 
-auto_repair_reason() {
-  [[ "$AUTO_REPAIR_ALLOWED" -eq 1 ]] || return 1
-  [[ "$DO_REPAIR" -eq 0 ]] || return 1
-  [[ "$DO_OPEN" -eq 1 ]] || return 1
-  [[ "$INTERNET_ALREADY_OPEN" -eq 0 ]] || return 1
-
-  if [[ -z "$PORTAL_URL" ]]; then
-    print -- "read-only-path-unresolved"
-  elif system_proxy_enabled; then
-    print -- "portal-found-system-proxy-enabled"
-  elif custom_dns_configured; then
-    print -- "portal-found-custom-dns"
-  else
-    return 1
-  fi
-}
-
 launch_captive_assistant() {
   local app="/System/Library/CoreServices/Captive Network Assistant.app"
   if [[ "$DO_OPEN" -eq 0 ]]; then
@@ -628,7 +771,7 @@ launch_captive_assistant() {
   elif open "$app" >/dev/null 2>&1; then
     CAPTIVE_ASSISTANT_LAUNCHED=1
     log "INFO" "OPEN status=launched target=system-captive-assistant"
-    status_message "portal-opened" "认证页面已打开，请在页面中完成登录。"
+    status_message "assistant-launched" "已启动系统认证助手，尚未确认页面是否加载。"
     return 0
   else
     log "WARN" "OPEN status=failed target=system-captive-assistant"
@@ -649,7 +792,7 @@ dns_servers_for_test() {
 
 deep_diagnostics() {
   log "INFO" "PHASE deep-diagnostics"
-  local router server output rc address port endpoint host proxy_port level
+  local router server output rc address port level
   router="$(current_router)"
 
   if [[ -n "$router" ]]; then
@@ -660,9 +803,9 @@ deep_diagnostics() {
     fi
     for port in 80 443; do
       if nc -G 2 -z -n "$router" "$port" >/dev/null 2>&1; then
-        log "INFO" "GATEWAY_TCP address=$router port=$port status=reachable"
+        log "INFO" "GATEWAY_TCP path=unbound address=$router port=$port status=reachable"
       else
-        log "INFO" "GATEWAY_TCP address=$router port=$port status=closed-or-filtered"
+        log "INFO" "GATEWAY_TCP path=unbound address=$router port=$port status=closed-or-filtered"
       fi
     done
   else
@@ -674,36 +817,34 @@ deep_diagnostics() {
     rc=0
     output="$(dig @"$server" captive.apple.com A +time=2 +tries=1 +short 2>&1)" || rc=$?
     if [[ "$rc" -eq 0 && -n "$output" ]]; then
-      log "INFO" "DNS_TEST server=$server status=ok answer=${output//$'\n'/,}"
+      if print -r -- "$output" | grep -Eq '^198\.(18|19)\.'; then
+        log "WARN" "DNS_TEST path=unbound server=$server status=fake-ip"
+      else
+        log "INFO" "DNS_TEST path=unbound server=$server status=response"
+      fi
     else
-      log "WARN" "DNS_TEST server=$server status=failed exit=$rc detail=${output//$'\n'/ }"
+      log "WARN" "DNS_TEST path=unbound server=$server status=failed exit=$rc"
     fi
   done < <(dns_servers_for_test)
 
   for address in 1.1.1.1 8.8.8.8; do
     for port in 80 443; do
       if nc -G 2 -z -n "$address" "$port" >/dev/null 2>&1; then
-        log "INFO" "TCP_TEST address=$address port=$port status=reachable"
+        log "INFO" "TCP_TEST path=unbound address=$address port=$port status=reachable"
       else
-        log "WARN" "TCP_TEST address=$address port=$port status=blocked-or-timeout"
+        log "WARN" "TCP_TEST path=unbound address=$address port=$port status=blocked-or-timeout"
       fi
     done
   done
 
-  endpoint="$(proxy_endpoint -getwebproxy || true)"
-  if [[ -n "$endpoint" ]]; then
-    host="${endpoint%%|*}"
-    proxy_port="${endpoint#*|}"
+  if [[ "$TRANSPORT_PORT" == <1024-65535> ]]; then
     rc=0
-    output="$(curl --ipv4 -sS -o /dev/null -x "http://$host:$proxy_port" -w 'http=%{http_code} remote=%{remote_ip} total=%{time_total}s' --connect-timeout 4 --max-time 7 "http://captive.apple.com/hotspot-detect.html" 2>&1)" || rc=$?
+    output="$(transport_curl -o /dev/null -w 'http=%{http_code} tls=%{time_appconnect}s total=%{time_total}s' --connect-timeout 6 --max-time 8 "https://www.apple.com/library/test/success.html" 2>/dev/null)" || rc=$?
     [[ "$rc" -eq 0 ]] && level="INFO" || level="WARN"
-    log "$level" "PROXY_TEST endpoint=$host:$proxy_port curl=$rc $output"
+    log "$level" "HTTPS_TEST path=bound-socks5 target=apple curl=$rc $output"
+  else
+    log "WARN" "HTTPS_TEST status=skipped reason=no-bound-transport"
   fi
-
-  rc=0
-  output="$(curl --noproxy '*' --ipv4 -sS -o /dev/null -w 'http=%{http_code} remote=%{remote_ip} dns=%{time_namelookup}s connect=%{time_connect}s tls=%{time_appconnect}s total=%{time_total}s' --connect-timeout 5 --max-time 8 "https://www.apple.com/library/test/success.html" 2>&1)" || rc=$?
-  [[ "$rc" -eq 0 ]] && level="INFO" || level="WARN"
-  log "$level" "HTTPS_TEST target=apple curl=$rc $output"
 
   if [[ -x /usr/libexec/ApplicationFirewall/socketfilterfw ]]; then
     output="$(command_output /usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate)"
@@ -727,7 +868,8 @@ capture_proxy_state() {
 
 backup_network_state() {
   LAST_STATE_FILE="$STATE_DIR/$RUN_ID.zsh"
-  local dns_output dns_auto=0
+  local dns_output dns_auto=0 snapshot_device="$WIFI_DEVICE" snapshot_file
+  local snapshot_preserves_proxy="$REPAIR_PRESERVE_PROXY"
   local -a dns_servers
   dns_output="$(configured_dns)"
   if [[ "$dns_output" == *"There aren't any DNS Servers set"* ]]; then
@@ -746,15 +888,26 @@ backup_network_state() {
   discovery_output="$(command_output networksetup -getproxyautodiscovery "$WIFI_SERVICE")"
   discovery_enabled="$(print -r -- "$discovery_output" | awk -F': ' '/Auto Proxy Discovery:/ { print $2; exit }')"
 
-  {
-    typeset -p WIFI_SERVICE
-    typeset -p dns_auto dns_servers
-    typeset -p web_enabled web_server web_port
-    typeset -p secure_enabled secure_server secure_port
-    typeset -p socks_enabled socks_server socks_port
-    typeset -p pac_enabled pac_url discovery_enabled
-  } >"$LAST_STATE_FILE"
-  chmod 600 "$LAST_STATE_FILE"
+  if [[ -z "$dns_output" || "${web_enabled:-}" != (Yes|No) || "${secure_enabled:-}" != (Yes|No) ||
+        "${socks_enabled:-}" != (Yes|No) || "$pac_enabled" != (Yes|No) || "$discovery_enabled" != (On|Off) ]]; then
+    die "Could not read the original Wi-Fi settings. No changes were made."
+  fi
+  snapshot_file="$(mktemp "$STATE_DIR/.snapshot.XXXXXXXX")" ||
+    die "Could not create the Wi-Fi settings backup. No changes were made."
+  if ! (
+    umask 077
+    {
+      typeset -p WIFI_SERVICE snapshot_device snapshot_preserves_proxy
+      typeset -p dns_auto dns_servers
+      typeset -p web_enabled web_server web_port
+      typeset -p secure_enabled secure_server secure_port
+      typeset -p socks_enabled socks_server socks_port
+      typeset -p pac_enabled pac_url discovery_enabled
+    } >| "$snapshot_file"
+  ) || ! mv -- "$snapshot_file" "$LAST_STATE_FILE"; then
+    rm -f -- "$snapshot_file"
+    die "Could not save the original Wi-Fi settings. No changes were made."
+  fi
   log "INFO" "BACKUP state=${LAST_STATE_FILE:t}"
 }
 
@@ -762,8 +915,8 @@ sudo_run() {
   local description="$1"
   shift
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    log "DRY-RUN" "$description command=$*"
-  elif sudo "$@" >>"$RUN_LOG" 2>&1; then
+    log "DRY-RUN" "$description command=$1${2:+ $2}"
+  elif sudo "$@" >/dev/null 2>&1; then
     log "INFO" "ACTION status=ok name=$description"
   else
     ACTION_FAILURES=$((ACTION_FAILURES + 1))
@@ -771,28 +924,68 @@ sudo_run() {
   fi
 }
 
+acquire_network_lock() {
+  local lock_file="$STATE_DIR/network.lock"
+  zmodload zsh/system || die "Could not load the Wi-Fi settings lock."
+  (umask 077; : >>"$lock_file") || die "Could not create the Wi-Fi settings lock."
+  zsystem flock -t 0 -f REPAIR_LOCK_FD "$lock_file" ||
+    die "Another wifi-fix repair or restore is running."
+}
+
+clear_legacy_dhcp() {
+  local service_id="DHCP-$WIFI_DEVICE" state
+  state="$(scutil 2>/dev/null <<<"show State:/Network/Service/$service_id/IPv4")" || return 0
+  if print -r -- "$state" | awk -v wifi="$WIFI_DEVICE" '
+       $1 == "InterfaceName" && $2 == ":" && $3 == wifi && NF == 3 { found=1 }
+       END { exit !found }
+     '; then
+    sudo_run "remove-legacy-dhcp" ipconfig removeServiceWithId "$service_id" "$WIFI_DEVICE"
+  fi
+}
+
+restore_interrupted_repair() {
+  [[ "$REPAIR_PENDING" -eq 1 ]] || return 0
+  REPAIR_PENDING=0
+  trap '' INT TERM HUP
+  log "WARN" "AUTO_RESTORE status=starting trigger=interrupted"
+  restore_network automatic
+  finish_log
+}
+
 repair_network() {
   log "INFO" "PHASE repair"
-  status_message "repair-starting" "需要临时调整网络设置；完成后会自动恢复原设置。"
-  backup_network_state
+  if find_isolation_browser >/dev/null; then
+    REPAIR_PRESERVE_PROXY=1
+    status_message "repair-starting" "正在临时调整 Wi-Fi DNS 并重新获取网络地址。"
+  else
+    REPAIR_PRESERVE_PROXY=0
+    status_message "repair-starting" "未找到隔离浏览器，将临时调整 Wi-Fi DNS 和代理，联网或代理可能短时中断。"
+  fi
   REPAIR_PERFORMED=1
   if [[ "$DRY_RUN" -eq 0 ]]; then
     sudo -v || die "Administrator authorization is required for --repair."
+    backup_network_state
+    if [[ "$AUTO_RESTORE_ALLOWED" -eq 1 ]]; then
+      REPAIR_PENDING=1
+    fi
   fi
-  sudo_run "disable-http-proxy" networksetup -setwebproxystate "$WIFI_SERVICE" off
-  sudo_run "disable-https-proxy" networksetup -setsecurewebproxystate "$WIFI_SERVICE" off
-  sudo_run "disable-socks-proxy" networksetup -setsocksfirewallproxystate "$WIFI_SERVICE" off
-  sudo_run "disable-pac" networksetup -setautoproxystate "$WIFI_SERVICE" off
-  sudo_run "disable-proxy-autodiscovery" networksetup -setproxyautodiscovery "$WIFI_SERVICE" off
+  if [[ "$REPAIR_PRESERVE_PROXY" -eq 0 ]]; then
+    sudo_run "disable-http-proxy" networksetup -setwebproxystate "$WIFI_SERVICE" off
+    sudo_run "disable-https-proxy" networksetup -setsecurewebproxystate "$WIFI_SERVICE" off
+    sudo_run "disable-socks-proxy" networksetup -setsocksfirewallproxystate "$WIFI_SERVICE" off
+    sudo_run "disable-pac" networksetup -setautoproxystate "$WIFI_SERVICE" off
+    sudo_run "disable-proxy-autodiscovery" networksetup -setproxyautodiscovery "$WIFI_SERVICE" off
+  fi
   sudo_run "reset-dns-automatic" networksetup -setdnsservers "$WIFI_SERVICE" Empty
-  sudo_run "flush-dns-cache" dscacheutil -flushcache
-  sudo_run "restart-mdnsresponder" killall -HUP mDNSResponder
-  sudo_run "renew-dhcp" ipconfig set "$WIFI_DEVICE" DHCP
+  clear_legacy_dhcp
+  sudo_run "renew-dhcp" scutil --renew "$WIFI_DEVICE"
 
   if [[ "$DRY_RUN" -eq 0 ]]; then
     wait_for_network || true
   fi
-  sudo_run "restart-captive-agent" launchctl kickstart -k system/com.apple.captiveagent
+  if [[ "$REPAIR_PRESERVE_PROXY" -eq 0 ]]; then
+    sudo_run "restart-captive-agent" launchctl kickstart -k system/com.apple.captiveagent
+  fi
   log "INFO" "REPAIR_RESULT ip=$(current_ipv4) router=$(current_router) dns=$(configured_dns | paste -sd, -)"
 }
 
@@ -804,9 +997,137 @@ restore_proxy() {
   sudo_run "restore-$kind-state" networksetup "$state_command" "$WIFI_SERVICE" "$([[ "$enabled" == "Yes" ]] && print on || print off)"
 }
 
+effective_proxy_fields() {
+  local configuration
+  configuration="$(scutil --proxy 2>/dev/null)" || return 1
+  # scutil puts interface, domain, and service overrides in nested collections.
+  print -r -- "$configuration" | awk '
+    /^[[:space:]]*$/ { next }
+    !opened {
+      if ($0 !~ /^[[:space:]]*<dictionary>[[:space:]]*[{][[:space:]]*$/) exit 1
+      opened=1
+      depth=1
+      next
+    }
+    depth == 0 { exit 1 }
+    /^[[:space:]]*[}][[:space:]]*$/ { depth--; next }
+    {
+      if (depth == 1) {
+        if (!match($0, /^[[:space:]]*[[:alnum:]_]+[[:space:]]*:[[:space:]]*/)) exit 1
+        key=substr($0, 1, RLENGTH)
+        value=substr($0, RLENGTH + 1)
+        gsub(/[[:space:]:]/, "", key)
+        if (key ~ /^(HTTP|HTTPS|SOCKS)(Enable|Proxy|Port)$/ ||
+            key ~ /^(ProxyAutoConfigEnable|ProxyAutoConfigURLString|ProxyAutoDiscoveryEnable)$/) {
+          if (seen[key]++) exit 1
+          print key "\t" value
+        }
+      }
+      if ($0 ~ /:[[:space:]]*<(dictionary|array)>[[:space:]]*[{][[:space:]]*$/) depth++
+    }
+    END { if (!opened || depth != 0) exit 1 }
+  '
+}
+
+verify_effective_proxy() {
+  local primary fields key value kind expected_flag actual_flag comparison
+  local expected_host actual_host expected_port actual_port
+  local result="matched"
+  local -a comparisons
+  local -A actual expected_enabled expected_hosts expected_ports
+
+  if ! primary="$(primary_network_interface)"; then
+    log "WARN" "PROXY_VERIFY status=unknown reason=primary-interface-unconfirmed"
+    status_message "proxy-unverified" "未能确认系统代理是否已生效，请查看日志。"
+    return 0
+  elif [[ "$primary" != "$WIFI_DEVICE" ]]; then
+    log "WARN" "PROXY_VERIFY status=not-wifi-primary primary_if=$primary wifi_if=$WIFI_DEVICE"
+    status_message "proxy-not-wifi-primary" "当前主网络不是 Wi-Fi，无法确认 Wi-Fi 的代理是否已生效。"
+    return 0
+  elif ! fields="$(effective_proxy_fields)"; then
+    log "WARN" "PROXY_VERIFY status=unknown reason=effective-settings-unavailable"
+    status_message "proxy-unverified" "未能确认系统代理是否已生效，请查看日志。"
+    return 0
+  fi
+
+  while IFS=$'\t' read -r key value; do
+    [[ -n "$key" ]] && actual[$key]="$value"
+  done <<<"$fields"
+  expected_enabled=(
+    HTTP "${web_enabled:-}" HTTPS "${secure_enabled:-}" SOCKS "${socks_enabled:-}"
+    ProxyAutoConfig "${pac_enabled:-}" ProxyAutoDiscovery "${discovery_enabled:-}"
+  )
+  expected_hosts=(HTTP "${web_server:-}" HTTPS "${secure_server:-}" SOCKS "${socks_server:-}")
+  expected_ports=(HTTP "${web_port:-}" HTTPS "${secure_port:-}" SOCKS "${socks_port:-}")
+
+  for kind in HTTP HTTPS SOCKS ProxyAutoConfig ProxyAutoDiscovery; do
+    key="${kind}Enable"
+    actual_flag="${actual[$key]-0}"
+    case "${expected_enabled[$kind]}" in
+      Yes|On) expected_flag=1 ;;
+      No|Off) expected_flag=0 ;;
+      *) expected_flag=unknown ;;
+    esac
+
+    comparison="matched"
+    if [[ "$expected_flag" == "unknown" || ( "$actual_flag" != 0 && "$actual_flag" != 1 ) ]]; then
+      comparison="unknown"
+    elif [[ "$expected_flag" != "$actual_flag" ]]; then
+      comparison="mismatch"
+    elif [[ "$expected_flag" == 1 ]]; then
+      case "$kind" in
+        HTTP|HTTPS|SOCKS)
+          key="${kind}Proxy"
+          expected_host="${expected_hosts[$kind]}"
+          actual_host="${actual[$key]:-}"
+          key="${kind}Port"
+          expected_port="${expected_ports[$kind]}"
+          actual_port="${actual[$key]:-}"
+          if [[ -z "$expected_host" || -z "$actual_host" || "$expected_host" == "(null)" ||
+                "$actual_host" == "(null)" || "$actual_host" == \<* || "$actual_host" == *[[:space:]]* ||
+                "$expected_port" != <1-65535> || "$actual_port" != <1-65535> ]]; then
+            comparison="unknown"
+          elif [[ "${expected_host:l}" != "${actual_host:l}" || "$expected_port" != "$actual_port" ]]; then
+            comparison="mismatch"
+          fi
+          ;;
+        ProxyAutoConfig)
+          actual_host="${actual[ProxyAutoConfigURLString]:-}"
+          if [[ -z "${pac_url:-}" || -z "$actual_host" || "$pac_url" == "(null)" ||
+                "$actual_host" == "(null)" || "$actual_host" == \<* ]]; then
+            comparison="unknown"
+          elif [[ "$pac_url" != "$actual_host" ]]; then
+            comparison="mismatch"
+          fi
+          ;;
+      esac
+    fi
+    comparisons+=("$kind=$comparison")
+    if [[ "$comparison" == "mismatch" || ( "$comparison" == "unknown" && "$result" == "matched" ) ]]; then
+      result="$comparison"
+    fi
+  done
+
+  case "$result" in
+    matched)
+      log "INFO" "PROXY_VERIFY status=matched ${(j: :)comparisons}"
+      status_message "proxy-verified" "已确认当前默认系统代理与备份一致。"
+      ;;
+    mismatch)
+      log "WARN" "PROXY_VERIFY status=mismatch ${(j: :)comparisons}"
+      status_message "proxy-mismatch" "原系统代理尚未生效。方便短时断网时，可手动重新启用 Wi-Fi 网络服务。"
+      ;;
+    unknown)
+      log "WARN" "PROXY_VERIFY status=unknown ${(j: :)comparisons}"
+      status_message "proxy-unverified" "未能确认系统代理是否已生效，请查看日志。"
+      ;;
+  esac
+}
+
 restore_network() {
   local mode="${1:-manual}"
   local failures_before="$ACTION_FAILURES"
+  local detected_service="$WIFI_SERVICE" snapshot_device="" snapshot_preserves_proxy=0
   local -a backups
   if [[ "$mode" != "automatic" || -z "$LAST_STATE_FILE" || ! -f "$LAST_STATE_FILE" ]]; then
     backups=("$STATE_DIR"/*.zsh(N.om))
@@ -814,6 +1135,10 @@ restore_network() {
     LAST_STATE_FILE="${backups[1]}"
   fi
   source "$LAST_STATE_FILE"
+  if [[ ( -n "$detected_service" && "$WIFI_SERVICE" != "$detected_service" ) ||
+        ( -n "$snapshot_device" && "$snapshot_device" != "$WIFI_DEVICE" ) ]]; then
+    die "The saved Wi-Fi service does not match the current network service."
+  fi
   if [[ "$DRY_RUN" -eq 0 ]]; then
     sudo -v || die "Administrator authorization is required for --restore."
   fi
@@ -822,21 +1147,36 @@ restore_network() {
   else
     sudo_run "restore-dns" networksetup -setdnsservers "$WIFI_SERVICE" "${dns_servers[@]}"
   fi
-  restore_proxy web "$web_enabled" "$web_server" "$web_port" -setwebproxy -setwebproxystate
-  restore_proxy secure "$secure_enabled" "$secure_server" "$secure_port" -setsecurewebproxy -setsecurewebproxystate
-  restore_proxy socks "$socks_enabled" "$socks_server" "$socks_port" -setsocksfirewallproxy -setsocksfirewallproxystate
-  if [[ -n "$pac_url" && "$pac_url" != "(null)" ]]; then
-    sudo_run "restore-pac-url" networksetup -setautoproxyurl "$WIFI_SERVICE" "$pac_url"
+  if [[ "$snapshot_preserves_proxy" -eq 0 ]]; then
+    restore_proxy web "$web_enabled" "$web_server" "$web_port" -setwebproxy -setwebproxystate
+    restore_proxy secure "$secure_enabled" "$secure_server" "$secure_port" -setsecurewebproxy -setsecurewebproxystate
+    restore_proxy socks "$socks_enabled" "$socks_server" "$socks_port" -setsocksfirewallproxy -setsocksfirewallproxystate
+    if [[ -n "$pac_url" && "$pac_url" != "(null)" ]]; then
+      sudo_run "restore-pac-url" networksetup -setautoproxyurl "$WIFI_SERVICE" "$pac_url"
+    fi
+    sudo_run "restore-pac-state" networksetup -setautoproxystate "$WIFI_SERVICE" "$([[ "$pac_enabled" == "Yes" ]] && print on || print off)"
+    sudo_run "restore-proxy-autodiscovery" networksetup -setproxyautodiscovery "$WIFI_SERVICE" "$([[ "$discovery_enabled" == "On" ]] && print on || print off)"
+  else
+    log "INFO" "RESTORE_PROXY_WRITE status=skipped reason=preserved-during-repair"
   fi
-  sudo_run "restore-pac-state" networksetup -setautoproxystate "$WIFI_SERVICE" "$([[ "$pac_enabled" == "Yes" ]] && print on || print off)"
-  sudo_run "restore-proxy-autodiscovery" networksetup -setproxyautodiscovery "$WIFI_SERVICE" "$([[ "$discovery_enabled" == "On" ]] && print on || print off)"
-  if [[ "$ACTION_FAILURES" -eq "$failures_before" ]]; then
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "INFO" "RESULT status=restore-dry-run source=${LAST_STATE_FILE:t}"
+  elif [[ "$ACTION_FAILURES" -eq "$failures_before" ]]; then
     RESTORE_COMPLETED=1
     if [[ "$mode" == "automatic" ]]; then
       log "INFO" "AUTO_RESTORE status=completed source=${LAST_STATE_FILE:t}"
     else
       log "INFO" "RESULT status=restored source=${LAST_STATE_FILE:t}"
     fi
+    if [[ "$snapshot_preserves_proxy" -eq 1 ]]; then
+      status_message "restore-completed" "原 DNS 设置已写回。"
+    else
+      status_message "restore-completed" "原代理和 DNS 设置已写回。"
+    fi
+    if [[ "$mode" == "manual" ]]; then
+      clear_legacy_dhcp
+    fi
+    verify_effective_proxy
   else
     RESTORE_COMPLETED=0
     if [[ "$mode" == "automatic" ]]; then
@@ -844,74 +1184,78 @@ restore_network() {
     else
       log "ERROR" "RESULT status=restore-failed source=${LAST_STATE_FILE:t}"
     fi
+    status_message "restore-failed" "部分设置未能恢复，请运行 wifi-fix --restore 后查看日志。"
   fi
 }
 
-reset_detection_result() {
-  PORTAL_URL=""
-  PORTAL_SOURCE=""
-  PORTAL_METHOD=""
-  INTERNET_ALREADY_OPEN=0
-  FALLBACK_URL=""
+apple_success() {
+  perl -0777 -e '
+    my $body = <STDIN> // "";
+    exit 1 if length($body) > 255;
+    $body =~ s/\s+//g;
+    exit($body =~ m{\A(?:Success|<html><head><title>Success</title></head><body>Success</body></html>)\z}i ? 0 : 1);
+  '
+}
+
+apple_check() {
+  local response
+  response="$(transport_curl --connect-timeout 5 --max-time 6 \
+    -w '%{http_code}' -- "$1" 2>/dev/null)" || return 1
+  [[ "$response" == *200 ]] && print -rn -- "${response%200}" | apple_success
+}
+
+secure_internet_open() {
+  apple_check 'https://www.apple.com/library/test/success.html'
 }
 
 direct_internet_open() {
-  local body
-  body="$(curl --noproxy '*' --ipv4 -sS --connect-timeout 3 --max-time 5 \
-    'http://captive.apple.com/hotspot-detect.html' 2>/dev/null || true)"
-  [[ "$body" == *"Success"* && ${#body} -lt 256 ]]
+  apple_check 'http://captive.apple.com/hotspot-detect.html' && secure_internet_open
 }
 
-interrupt_auth_wait() {
-  AUTH_WAIT_INTERRUPTED=1
+wait_for_access() {
+  local start=$SECONDS end current
+  [[ "$AUTH_WAIT_SECONDS" == <0-900> ]] || AUTH_WAIT_SECONDS=180
+  end=$(( start + AUTH_WAIT_SECONDS ))
+  ACCESS_STATE=no-window
+  if [[ "$INTERNET_ALREADY_OPEN" -eq 1 ]]; then
+    ACCESS_STATE=verified
+  elif [[ "$OPEN_TARGET_LAUNCHED" -eq 1 || "$CAPTIVE_ASSISTANT_LAUNCHED" -eq 1 ]]; then
+    ACCESS_STATE=timeout
+    log "INFO" "PHASE wait-for-login timeout=${AUTH_WAIT_SECONDS}s"
+    while (( SECONDS < end )); do
+      current="$(network_fingerprint)"
+      if [[ "$current" != "$START_FINGERPRINT" ]]; then
+        ACCESS_STATE=network-changed
+        break
+      fi
+      if direct_internet_open; then
+        if [[ "$(network_fingerprint)" == "$START_FINGERPRINT" ]]; then
+          ACCESS_STATE=verified
+        else
+          ACCESS_STATE=network-changed
+        fi
+        break
+      fi
+      if [[ "$OPEN_TARGET_LAUNCHED" == 1 ]] && ! browser_running; then
+        ACCESS_STATE=closed
+        break
+      fi
+      sleep 3
+    done
+  fi
+  log "INFO" "LOGIN status=$ACCESS_STATE wait=$(( SECONDS - start ))s"
+  if [[ "$ACCESS_STATE" == verified ]]; then
+    status_message "access-verified" "Wi-Fi 已通过 HTTP 和 HTTPS 联网检查。"
+  else
+    status_message "access-unconfirmed" "尚未确认网络放行，正在结束本次临时会话。"
+  fi
 }
 
 wait_for_login_and_restore() {
-  local outcome="no-window" waited=0 initial_fingerprint current_fingerprint
-
-  if [[ "$INTERNET_ALREADY_OPEN" -eq 1 ]] || direct_internet_open; then
-    outcome="authenticated"
-  elif [[ "$OPEN_TARGET_LAUNCHED" -eq 1 || "$CAPTIVE_ASSISTANT_LAUNCHED" -eq 1 ]]; then
-    outcome="timeout"
-    initial_fingerprint="$(network_fingerprint)"
-    log "INFO" "PHASE wait-for-login timeout=${AUTH_WAIT_SECONDS}s"
-    log "INFO" "LOGIN status=waiting action=complete-authentication-in-open-window"
-    status_message "login-waiting" "正在等待认证完成，最长 3 分钟..."
-    trap interrupt_auth_wait INT TERM HUP
-    while (( waited < AUTH_WAIT_SECONDS )); do
-      if direct_internet_open; then
-        outcome="authenticated"
-        break
-      fi
-      if [[ "$AUTH_WAIT_INTERRUPTED" -eq 1 ]]; then
-        outcome="interrupted"
-        break
-      fi
-      current_fingerprint="$(network_fingerprint)"
-      if [[ "$current_fingerprint" != "$initial_fingerprint" ]]; then
-        outcome="network-changed"
-        break
-      fi
-      sleep 3 || true
-      waited=$((waited + 3))
-    done
-    trap - INT TERM HUP
-  fi
-
-  if [[ "$outcome" == "authenticated" ]]; then
-    log "INFO" "LOGIN status=completed wait=${waited}s"
-    status_message "login-completed" "认证成功，正在恢复原来的网络设置..."
-  else
-    log "WARN" "LOGIN status=unconfirmed reason=$outcome wait=${waited}s"
-    status_message "login-unconfirmed" "暂未确认认证成功，正在恢复原来的网络设置..."
-  fi
-  log "INFO" "AUTO_RESTORE status=starting trigger=$outcome"
+  wait_for_access
+  log "INFO" "AUTO_RESTORE status=starting trigger=$ACCESS_STATE"
   restore_network automatic
-  if [[ "$RESTORE_COMPLETED" -eq 1 ]]; then
-    status_message "restore-completed" "原来的代理和 DNS 已恢复。"
-  else
-    status_message "restore-failed" "部分设置未能恢复，请运行 wifi-fix --restore 后查看日志。"
-  fi
+  REPAIR_PENDING=0
 }
 
 verify_fingerprint() {
@@ -925,90 +1269,125 @@ verify_fingerprint() {
 }
 
 print_result() {
-  local elapsed
+  local elapsed result
   elapsed=$(( $(date '+%s') - START_EPOCH ))
-  if [[ -n "$PORTAL_URL" ]]; then
-    if [[ "$DO_OPEN" -eq 1 ]]; then
-      log "INFO" "RESULT status=portal-opened method=$PORTAL_METHOD source=$(redact_url "$PORTAL_SOURCE") host=$(url_host "$PORTAL_URL") probes=$PROBE_COUNT elapsed=${elapsed}s"
-    else
-      log "INFO" "RESULT status=portal-found method=$PORTAL_METHOD source=$(redact_url "$PORTAL_SOURCE") host=$(url_host "$PORTAL_URL") probes=$PROBE_COUNT elapsed=${elapsed}s"
-    fi
-  elif [[ "$INTERNET_ALREADY_OPEN" -eq 1 ]]; then
-    log "INFO" "RESULT status=internet-already-open probes=$PROBE_COUNT elapsed=${elapsed}s"
+  if [[ "$INTERNET_ALREADY_OPEN" -eq 1 ]]; then
+    result=internet-already-open
+  elif [[ "$ACCESS_STATE" == verified ]]; then
+    result=internet-verified
+  elif [[ "$OPEN_TARGET_LAUNCHED" -eq 1 ]]; then
+    result=access-unconfirmed
   elif [[ "$CAPTIVE_ASSISTANT_LAUNCHED" -eq 1 ]]; then
-    log "INFO" "RESULT status=captive-assistant-launched probes=$PROBE_COUNT elapsed=${elapsed}s"
+    result=captive-assistant-launched
+  elif [[ -n "$PORTAL_URL" ]]; then
+    result=portal-found
   else
-    log "ERROR" "RESULT status=portal-not-found probes=$PROBE_COUNT responses=$PROBE_RESPONSES dns_failures=$PROBE_DNS_FAILURES connect_failures=$PROBE_CONNECT_FAILURES timeouts=$PROBE_TIMEOUTS elapsed=${elapsed}s"
-    log "INFO" "NEXT_STEP command='wifi-fix --repair' log=~/Library/Logs/wifi-fix/latest.log"
+    result=portal-not-found
   fi
+  log "INFO" "RESULT status=$result page=$BROWSER_STATE access=$ACCESS_STATE method=${PORTAL_METHOD:-none} probes=$PROBE_COUNT responses=$PROBE_RESPONSES failures=$(( PROBE_COUNT - PROBE_RESPONSES )) timeouts=$PROBE_TIMEOUTS elapsed=${elapsed}s"
+}
+
+finish_session() {
+  trap '' INT TERM HUP
+  transport_diagnostics
+  stop_transport
+  restore_interrupted_repair
 }
 
 main() {
+  setopt localtraps
   parse_args "$@"
+  if (( DIAGNOSE_ONLY && (DO_REPAIR || DO_RESTORE) )); then
+    print -u2 -- "wifi-fix: --diagnose cannot modify network settings."
+    return 1
+  fi
   ensure_paths
   check_platform
   detect_wifi
   log "INFO" "START run=$RUN_ID"
   status_message "checking" "正在检查当前 Wi-Fi..."
-  wait_for_network || true
+  NETWORK_READY=0
+  if wait_for_network; then NETWORK_READY=1; fi
   START_FINGERPRINT="$(network_fingerprint)"
   log_snapshot
 
   if [[ "$DO_RESTORE" -eq 1 ]]; then
+    [[ "$DRY_RUN" -eq 1 ]] || acquire_network_lock
     restore_network manual
     verify_fingerprint
     finish_log
     return 0
   fi
 
-  [[ "$DO_REPAIR" -eq 1 ]] && repair_network
-  quick_detect
-
-  if [[ -z "$PORTAL_URL" && "$INTERNET_ALREADY_OPEN" -eq 0 ]]; then
-    inspect_captive_agent
-  fi
-
-  local repair_reason
-  repair_reason="$(auto_repair_reason || true)"
-  if [[ -n "$repair_reason" ]]; then
-    if [[ "$CAPTIVE_PROXY_CONFLICT" -eq 1 ]]; then
-      repair_reason="captive-agent-proxy-conflict"
-    fi
-    log "WARN" "AUTO_REPAIR reason=$repair_reason"
+  local result_code=0
+  trap 'finish_session; exit 130' INT
+  trap 'finish_session; exit 143' TERM
+  trap 'finish_session; exit 129' HUP
+  trap finish_session EXIT
+  if [[ "$DO_REPAIR" -eq 1 ]]; then
+    [[ "$DRY_RUN" -eq 1 ]] || acquire_network_lock
     repair_network
-    reset_detection_result
-    quick_detect
-  fi
-
-  if [[ -n "$PORTAL_URL" ]]; then
-    open_one "$PORTAL_URL"
-  elif [[ "$INTERNET_ALREADY_OPEN" -eq 0 ]]; then
-    status_message "diagnosing" "正在进一步检查认证网络..."
-    deep_diagnostics
-    launch_captive_assistant || open_one "${FALLBACK_URL:-http://captive.apple.com/hotspot-detect.html}"
-  elif [[ "$FORCE_DEEP" -eq 1 ]]; then
-    deep_diagnostics
-  fi
-
-  [[ "$FORCE_DEEP" -eq 1 && -n "$PORTAL_URL" ]] && deep_diagnostics
-
-  if [[ "$INTERNET_ALREADY_OPEN" -eq 1 && "$REPAIR_PERFORMED" -eq 0 ]]; then
-    status_message "already-open" "当前网络已经可以正常使用。"
-  elif [[ "$DO_OPEN" -eq 0 ]]; then
-    status_message "diagnosis-completed" "诊断完成，日志已保存到 ~/Library/Logs/wifi-fix/latest.log"
-  fi
-
-  if [[ "$REPAIR_PERFORMED" -eq 1 && "$DRY_RUN" -eq 0 ]]; then
-    if [[ "$AUTO_RESTORE_ALLOWED" -eq 1 ]]; then
-      wait_for_login_and_restore
-    else
-      log "INFO" "AUTO_RESTORE status=disabled next='wifi-fix --restore'"
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+      START_FINGERPRINT="$(network_fingerprint)"
+      [[ -n "$(current_ipv4)" && -n "$(current_router)" ]] && NETWORK_READY=1 || NETWORK_READY=0
     fi
   fi
+
+  if [[ "$NETWORK_READY" != 1 ]] || ! start_transport; then
+    log "WARN" "TRANSPORT status=unavailable dhcp_ready=$NETWORK_READY"
+    status_message "transport-unavailable" "无法建立 Wi-Fi 专用通道。请检查 DHCP 地址、本机 Python 3 和配套脚本。"
+    deep_diagnostics
+    result_code=2
+  else
+    quick_detect
+    if [[ -z "$PORTAL_URL" && "$INTERNET_ALREADY_OPEN" -eq 0 ]]; then
+      inspect_captive_agent
+      status_message "diagnosing" "正在进一步检查认证网络..."
+      deep_diagnostics
+    elif [[ "$FORCE_DEEP" -eq 1 ]]; then
+      deep_diagnostics
+    fi
+
+    if [[ "$(network_fingerprint)" != "$START_FINGERPRINT" ]]; then
+      ACCESS_STATE=network-changed
+      INTERNET_ALREADY_OPEN=0
+      status_message "network-changed" "检测到网络切换，已停止使用原来的认证地址。"
+      result_code=2
+    elif [[ "$INTERNET_ALREADY_OPEN" -eq 1 ]]; then
+      status_message "already-open" "当前 Wi-Fi 已通过联网检查。"
+    elif [[ -n "$PORTAL_URL" || -n "$FALLBACK_URL" ]]; then
+      open_one "${PORTAL_URL:-$FALLBACK_URL}"
+      [[ "$BROWSER_STATE" == failed ]] && transport_diagnostics
+    elif [[ "$DO_OPEN" == 1 && "$DRY_RUN" == 0 ]]; then
+      status_message "no-portal" "没有收到可用认证入口。保留当前连接，稍后可重新运行。"
+      result_code=2
+    fi
+  fi
+
+  if [[ "$DO_OPEN" -eq 0 ]]; then
+    status_message "diagnosis-completed" "诊断完成，请查看 ~/Library/Logs/wifi-fix/latest.log"
+  fi
+  if [[ "$REPAIR_PERFORMED" -eq 1 && "$DRY_RUN" -eq 0 && "$AUTO_RESTORE_ALLOWED" -eq 1 ]]; then
+    wait_for_login_and_restore
+    [[ "$RESTORE_COMPLETED" == 1 ]] || result_code=1
+  elif [[ "$OPEN_TARGET_LAUNCHED" -eq 1 || "$CAPTIVE_ASSISTANT_LAUNCHED" -eq 1 ]]; then
+    wait_for_access
+  fi
+  if [[ "$REPAIR_PERFORMED" == 1 && "$AUTO_RESTORE_ALLOWED" == 0 ]]; then
+    log "INFO" "AUTO_RESTORE status=disabled next='wifi-fix --restore'"
+  fi
+  if [[ "$DO_OPEN" == 1 && "$DRY_RUN" == 0 && "$INTERNET_ALREADY_OPEN" == 0 && "$ACCESS_STATE" != verified && "$result_code" == 0 ]]; then
+    result_code=2
+  fi
+  transport_stats
+  transport_diagnostics
+  stop_transport
   verify_fingerprint
   print_result
   log "INFO" "END run=$RUN_ID"
   finish_log
+  trap - EXIT
+  return "$result_code"
 }
 
 if [[ "${WIFI_FIX_NO_MAIN:-0}" -ne 1 ]]; then

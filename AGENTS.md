@@ -14,13 +14,13 @@
 
 ## Required behavior
 
-- Keep the default path read-only first. If it cannot confirm open internet or produce a usable portal path, automatically back up and repair once. Also repair before opening a found portal when system proxies or custom DNS remain enabled.
+- 普通运行和诊断只读网络配置。认证探测和认证窗口单独直连；系统级修复仅由显式 `--repair` 触发。
 - Open at most one browser page per run.
 - Probe both hostnames and IP addresses over plain HTTP with system proxies bypassed.
 - Preserve support for HTTP Location/Refresh, JavaScript redirects, Meta Refresh, and WISPr NextURL.
 - Run deep diagnostics automatically when no portal is found.
-- Wait for DHCP before probing, and relaunch the macOS captive flow after the single automatic repair attempt.
-- Back up network settings before `--repair`; keep `--restore` working.
+- 探测前等待 DHCP 就绪。需要更新租约时操作常规 Wi-Fi 服务，避免创建脱离服务配置的临时 DHCP 主服务。
+- 显式修复前备份受影响的设置，兼容已有的 `--restore` 备份；恢复代理后用 `scutil --proxy` 核对实际生效值。
 - Treat repair as a transaction: wait for authentication after opening one portal, then automatically restore the saved proxy and DNS state. Also restore on timeout, network change, or interrupted waiting unless explicitly disabled.
 - Never write raw Wi-Fi names or URL query values to the shareable log.
 - Raw response evidence must remain outside the repository and user-readable only.
