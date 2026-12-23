@@ -6,7 +6,9 @@ check:
 	zsh -n install.sh
 	zsh -n bin/wifi_snapshot.zsh
 	zsh -n apps/macos/build.sh
+	zsh -n cli/build.sh
 	zsh -n tests/test.sh
+	zsh -n tests/test_cli.sh
 	python3 -IB -c 'from pathlib import Path; files = list(Path("bin").glob("*.py")) + list(Path("tests").glob("*.py")); [compile(p.read_bytes(), str(p), "exec") for p in files]; print("Syntax OK", len(files), "Python files")'
 
 test:
@@ -40,3 +42,10 @@ test-portal:
 	swiftc -swift-version 5 -target $$(uname -m)-apple-macosx14.0 -module-cache-path build/modules native/Portal.swift native/Relay.swift tests/test_portal.swift -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker native/Info.plist -o build/test-portal
 	./build/test-portal
 	WIFI_FIX_TEST_DOMAIN=1 ./build/test-portal
+
+.PHONY: cli test-cli
+cli:
+	zsh cli/build.sh
+
+test-cli: cli
+	zsh tests/test_cli.sh

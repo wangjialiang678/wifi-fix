@@ -4,6 +4,7 @@
 
 ## 无需切换网络的验证
 
+- `make test-cli` 构建单文件命令，在临时目录校验独立执行和错误事件。分发前将 ZIP 解压到空目录，只保留 `wifi-fix`，核对签名、权限、版本和校验和，再运行 `./wifi-fix --events-json --diagnose`。
 - `make all` 检查命令行、代理配置模拟、DNS、SOCKS5、快照解析和状态回放。
 - `make check-darwin` 在真实网卡上检查兼容后端的绑定和子进程退出，不发上游请求。
 - `make test-portal` 在登录桌面内开临时 WebKit 窗口，分别验证 IP 和域名目标。测试以本地 socketpair 代替实际站点，确认主页面和 iframe 都经过指定代理。

@@ -1,6 +1,15 @@
 # Agent integration · 本地接口 v1
 
-Agent、快捷指令或其他宿主可以直接调用已安装应用的命令行入口。不要解析中文提示、系统日志或窗口标题。
+Agent、快捷指令或其他宿主可以直接运行单文件命令。请使用自己确认过的可执行文件路径。不要解析中文提示、系统日志或窗口标题。
+
+```sh
+./wifi-fix --version
+./wifi-fix --events-json --diagnose
+```
+
+单文件版支持 `./wifi-fix --print-script`，只输出内嵌的脚本和快照读取代码。查看后在仓库内修改源码并运行 `make test-cli`，使用构建出的 `build/cli/wifi-fix`。导出的文本不包含 Swift 通道，无法单独替代这个可执行文件。
+
+已安装菜单栏应用的用户也可以直接使用应用内的命令。
 
 ```sh
 tool="$HOME/Applications/Wi-Fi Fix.app/Contents/Resources/bin/wifi-fix"
@@ -27,6 +36,7 @@ tool="$HOME/Applications/Wi-Fi Fix.app/Contents/Resources/bin/wifi-fix"
 ## 源码入口
 
 - `bin/wifi-fix` 负责探测次序、页面识别、事件和网络事务。新增跳转规则应先加离线用例。
-- `native/` 是正式应用使用的原生 Wi-Fi 通道与认证窗口。普通界面不接受任意命令或 URL。
+- `cli/` 负责把脚本和原生通道打包为一个可执行文件。保留原进程号以便取消任务，不读取旁边的脚本。
+- `native/` 是单文件命令与应用共用的原生 Wi-Fi 通道与认证窗口。普通界面不接受任意命令或 URL。
 - `bin/wifi_transport.py` 是独立运行源码时的兼容后端，供开发者做交叉检查。不存在静默降级到系统代理的路径。
 - 安装应用后更新应用包即可同步其内部命令。修改源码需重新 `make app` 并更新安装副本。在仓库内运行 `make all` 需要 Python 及 Swift 编译工具。

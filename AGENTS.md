@@ -8,6 +8,7 @@
 
 - Runtime: `bin/wifi-fix`, `bin/wifi_transport.py`, `bin/wifi_snapshot.zsh`
 - Swift transport and ephemeral WebKit portal: `native/` (macOS 14+). Standalone source CLI uses Python/Chromium.
+- Standalone native CLI: `cli/` embeds the shared scripts and the Swift transport. Never load sidecars from the download directory.
 - Menu bar application: `apps/macos/`
 - Installer: `install.sh`
 - Tests: `tests/test.sh`
@@ -35,6 +36,7 @@ Run:
 ```bash
 zsh tests/test.sh
 make all
+make test-cli
 make app
 ```
 

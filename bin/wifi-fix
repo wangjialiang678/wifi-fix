@@ -2,11 +2,21 @@
 set -u
 
 VERSION="2.0.0-beta.1"
-WIFI_TRANSPORT="${${(%):-%x}:A:h}/wifi_transport.py"
-NATIVE_TRANSPORT="${${(%):-%x}:A:h}/wifi-transport"
-# Only load the installed parser. Backups themselves are data, never scripts.
-SNAPSHOT_READY=0
-source "${${(%):-%x}:A:h}/wifi_snapshot.zsh" 2>/dev/null && SNAPSHOT_READY=1
+# The single-file launcher preloads the snapshot reader from its signed image.
+# Never look for plugins or scripts next to a downloaded executable.
+NATIVE_ARGUMENTS=()
+if (( $+functions[load_wifi_snapshot] )) && [[ -n "${WIFI_FIX_SELF:-}" ]]; then
+  NATIVE_TRANSPORT="$WIFI_FIX_SELF"
+  NATIVE_ARGUMENTS=(--internal-transport)
+  WIFI_TRANSPORT=""
+  SNAPSHOT_READY=1
+else
+  WIFI_TRANSPORT="${${(%):-%x}:A:h}/wifi_transport.py"
+  NATIVE_TRANSPORT="${${(%):-%x}:A:h}/wifi-transport"
+  # Only load the installed parser. Backups themselves are data, never scripts.
+  SNAPSHOT_READY=0
+  source "${${(%):-%x}:A:h}/wifi_snapshot.zsh" 2>/dev/null && SNAPSHOT_READY=1
+fi
 TRANSPORT_PORT=""
 TRANSPORT_PID=""
 BROWSER_STATE=none
@@ -14,7 +24,7 @@ BROWSER_DETAIL=""
 DIAG_COLLECTED=0
 ACCESS_STATE=unconfirmed
 NETWORK_READY=0
-SCRIPT_NAME="${0:t}"
+SCRIPT_NAME="wifi-fix"
 LOG_ROOT="${WIFI_FIX_LOG_ROOT:-$HOME/Library/Logs/wifi-fix}"
 STATE_DIR="${WIFI_FIX_STATE_DIR:-$HOME/.local/share/wifi-fix/network-state}"
 RUN_ID="${WIFI_FIX_RUN_ID:-$(date '+%Y%m%d-%H%M%S')-$$}"
@@ -663,7 +673,7 @@ start_transport() {
   [[ -n "$ip" ]] || return 1
   local -a helper
   if [[ -x "$NATIVE_TRANSPORT" ]]; then
-    helper=("$NATIVE_TRANSPORT")
+    helper=("$NATIVE_TRANSPORT" "${NATIVE_ARGUMENTS[@]}")
   else
     [[ -f "$WIFI_TRANSPORT" ]] || return 1
     command -v python3 >/dev/null 2>&1 || return 1

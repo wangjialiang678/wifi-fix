@@ -4,11 +4,25 @@
 
 [English](README.en.md) · [使用与排障](docs/direct-guide.md) · [设计与兼容性](docs/lessons-learned.md) · [版本记录](CHANGELOG.md) · [验证清单](docs/verification.md)
 
-**原生应用适用 macOS 14+ · 测试版**。普通检查不需要管理员权限，保留现有系统代理、DNS、路由和浏览器配置。它不能绕过登录、付费或使用条款，也无法保证所有 VPN 和认证系统都兼容。
+**单文件命令和菜单栏应用均适用 macOS 14+ · 测试版**。普通检查不需要管理员权限，保留现有系统代理、DNS、路由和浏览器配置。它不能绕过登录、付费或使用条款，也无法保证所有 VPN 和认证系统都兼容。
 
 ## 出发前准备
 
-应用使用系统 WebKit 认证窗口，不用安装 Python、Chrome 或开发工具。遇到证书警告请停止并核对网络。
+单文件命令和应用都用系统 WebKit 打开认证页。任选其一即可，无需另装 Python、Chrome 或开发工具。遇到证书警告请停止并核对网络。
+
+### 只用命令行
+
+拿到与 Mac 架构匹配的单文件版后，在终端进入解压目录。文件名是 `wifi-fix`，可放在任意目录，无需安装 App。用终端直接执行，无需加 `sh` 或 `python`。
+
+```sh
+./wifi-fix --version
+./wifi-fix             # 查找并打开认证页，完成登录前保留终端
+./wifi-fix --diagnose  # 可选，仅诊断
+```
+
+ZIP 保留可执行权限。若直接下载的文件缺少执行权限，先核对来源与校验和，再执行 `chmod +x ./wifi-fix`。当前本地测试包使用临时签名，未获 Apple 公证，其他 Mac 可能阻止启动。
+
+开发者可在仓库根目录运行 `make cli` 生成 `build/cli/wifi-fix`，需要 Apple 命令行开发工具。只复制这个文件即可。它内嵌同一份 zsh 脚本、快照读取器和原生网络通道。用 `./wifi-fix --print-script` 查看内嵌脚本，用 `./wifi-fix --events-json --diagnose` 接入 Agent。详见 [Agent 接口与二次开发](docs/agent-api.md)。
 
 ### 菜单栏应用
 
@@ -21,11 +35,11 @@ make app
 open "build/Wi-Fi Fix.app"
 ```
 
-### 命令行
+### 其他命令行方式
 
 安装应用后，可在仓库根目录运行 `./install.sh --app` 将命令链接到应用。也可直接调用应用内命令，无需安装开发依赖。详见 [Agent 接口与二次开发](docs/agent-api.md)。
 
-如需只运行源码版脚本，请准备 Python 3.9+ 和 Chrome、Chromium、Brave 或 Edge。缺少浏览器时会尝试系统认证助手，无法保证使用独立通道。
+如需直接运行未构建的源码脚本，请准备 Python 3.9+ 和 Chrome、Chromium、Brave 或 Edge。缺少浏览器时会尝试系统认证助手，无法保证使用独立通道。
 
 ```sh
 ./bin/wifi-fix
@@ -44,8 +58,8 @@ wifi-fix --diagnose
 
 ## 卸载和开发
 
-退出应用后把 App 移入废纸篓。命令行用户可将安装目录内的 `wifi-fix`、`wifi_transport.py`、`wifi_snapshot.zsh` 移到备份目录。移除前若有未还原的网络设置，请先完成还原。日志与备份独立保存。
+单文件版只需移走该文件。菜单栏版退出应用后把 App 移入废纸篓。通过安装脚本安装的用户可将安装目录内的 `wifi-fix`、`wifi_transport.py`、`wifi_snapshot.zsh` 移到备份目录。移除前若有未还原的网络设置，请先完成还原。日志与备份独立保存。
 
-`make all` 运行语法检查、离线测试和界面状态回放，需要 Swift、Python 和 OpenSSL，测试只使用本地回环服务。`make check-darwin` 验证真实网卡绑定与子进程清理，不向上游发请求。另可运行 `make test-portal` 做本地 WebKit 窗口测试。
+`make test-cli` 构建并在临时目录验证独立命令。`make all` 运行语法检查、离线测试和界面状态回放，需要 Swift、Python 和 OpenSSL，测试只使用本地回环服务。`make check-darwin` 验证真实网卡绑定与子进程清理，不向上游发请求。另可运行 `make test-portal` 做本地 WebKit 窗口测试。
 
 [MIT](LICENSE)

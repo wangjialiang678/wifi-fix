@@ -75,11 +75,17 @@ private final class Session {
     }
 }
 
+#if STANDALONE
+let transportArguments = Standalone.dispatch()
+#else
+let transportArguments = Array(CommandLine.arguments.dropFirst())
+#endif
+
 signal(SIGPIPE, SIG_IGN)
 alarm(900)
 MainActor.assumeIsolated {
     do {
-        try Session(Array(CommandLine.arguments.dropFirst())).run()
+        try Session(transportArguments).run()
     } catch {
         exit(1)
     }
