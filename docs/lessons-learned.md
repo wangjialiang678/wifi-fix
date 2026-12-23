@@ -17,6 +17,8 @@
 
 系统代理、代理客户端的规则/全局模式和 TUN 虚拟网卡是不同维度。发现 utun 不足以确认具体客户端正在接管流量。深度诊断包含系统路径对照，不能仅凭对照失败判定认证通道失败。
 
+关于 DHCP DNS、独立浏览器与物理网卡绑定各自解决的问题，参见 [captive-browser 源码对照](captive-browser.md)。诊断字段见[使用与排障](direct-guide.md#看懂代理环境)。
+
 ## 事件接口 v1
 
 `wifi-fix --events-json` 在标准输出逐行写 JSON。每条包含 version、run_id、code、elapsed（秒）。最后一条 finished 另含 exit_code、result、page、access、restore、proxy_verify。按 run_id 归组，忽略未知事件。缺少终态或进程退出码不一致时不得报告成功。诊断模式可用 `wifi-fix --events-json --diagnose`，不会打开页面。

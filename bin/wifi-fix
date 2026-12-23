@@ -1,7 +1,7 @@
 #!/bin/zsh
 set -u
 
-VERSION="2.0.0-beta.1"
+VERSION="2.0.0-beta.2"
 # The single-file launcher preloads the snapshot reader from its signed image.
 # Never look for plugins or scripts next to a downloaded executable.
 NATIVE_ARGUMENTS=()
@@ -299,8 +299,8 @@ current_router() {
   command_output ipconfig getoption "$WIFI_DEVICE" router | head -1
 }
 
-default_route_interface() {
-  command_output route -n get default | awk '/interface:/ { print $2; exit }'
+route_interface() {
+  command_output route -n get "$1" | awk '/interface:/ { print $2; exit }'
 }
 
 primary_network_interface() {
@@ -335,7 +335,7 @@ dhcp_option() {
 }
 
 network_fingerprint() {
-  print -r -- "ssid=$(current_ssid)|ip=$(current_ipv4)|router=$(current_router)|dhcp=$(dhcp_option server_identifier)|default_if=$(default_route_interface)"
+  print -r -- "ssid=$(current_ssid)|ip=$(current_ipv4)|router=$(current_router)|dhcp=$(dhcp_option server_identifier)|default_if=$(route_interface default)"
 }
 
 redact_url() {
@@ -402,18 +402,64 @@ proxy_summary() {
   print -r -- "$label=${enabled:-No}:$server:$port"
 }
 
+# effective_proxy_fields has already excluded scoped overrides. Never include
+# its server names, ports or PAC URLs in the summary.
+proxy_mode_from_fields() {
+  local key value manual=0 auto=0
+  while IFS=$'\t' read -r key value; do
+    [[ "$key" == (HTTP|HTTPS|SOCKS|ProxyAutoConfig|ProxyAutoDiscovery)Enable ]] || continue
+    [[ "$value" == 0 ]] && continue
+    if [[ "$value" != 1 ]]; then
+      print -r -- unknown
+      return
+    fi
+    case "$key" in
+      ProxyAuto*) auto=1 ;;
+      *) manual=1 ;;
+    esac
+  done <<<"$1"
+  case "$manual$auto" in
+    11) print -r -- manual+auto ;;
+    10) print -r -- manual ;;
+    01) print -r -- auto ;;
+    00) print -r -- off ;;
+  esac
+}
+
+# A utun listed by ifconfig can be idle. Sample actual IPv4 route selections
+# for the default and both existing TCP controls, including split routes.
+proxy_route_mode() {
+  local wifi="$1" interface result=wifi
+  for interface in "$2" "$3" "$4"; do
+    if [[ "$interface" == utun<-> ]]; then
+      print -r -- tunnel
+      return
+    elif [[ -z "$interface" || -z "$wifi" ]]; then
+      [[ "$result" == other ]] || result=unknown
+    elif [[ "$interface" != "$wifi" ]]; then
+      result=other
+    fi
+  done
+  print -r -- "$result"
+}
+
 log_snapshot() {
   local dns_config dns_dhcp dns_effective proxies env_pairs name
-  local vpn_lines utuns
+  local vpn_lines utuns fields default_if
 
   dns_config="$(configured_dns | paste -sd, -)"
   [[ "$dns_config" == *"There aren't any DNS Servers set"* ]] && dns_config="automatic"
   dns_dhcp="$(dhcp_option domain_name_server)"
   dns_effective="$(effective_dns)"
   proxies="$(proxy_summary HTTP -getwebproxy) $(proxy_summary HTTPS -getsecurewebproxy) $(proxy_summary SOCKS -getsocksfirewallproxy)"
+  if fields="$(effective_proxy_fields)"; then
+    DIAG_SYSTEM_PROXY="$(proxy_mode_from_fields "$fields")"
+  fi
+  default_if="$(route_interface default)"
+  DIAG_ROUTE="$(proxy_route_mode "$WIFI_DEVICE" "$default_if" "$(route_interface 1.1.1.1)" "$(route_interface 8.8.8.8)")"
 
   log "INFO" "SYSTEM version=$VERSION macos=$(sw_vers -productVersion) device=$WIFI_DEVICE"
-  log "INFO" "NETWORK ssid=$(current_ssid) ip=$(current_ipv4) mask=$(dhcp_option subnet_mask) router=$(current_router) default_if=$(default_route_interface)"
+  log "INFO" "NETWORK ssid=$(current_ssid) ip=$(current_ipv4) mask=$(dhcp_option subnet_mask) router=$(current_router) default_if=$default_if"
   log "INFO" "DHCP server=$(dhcp_option server_identifier) dns=${dns_dhcp:-none} lease=$(dhcp_option lease_time)"
   log "INFO" "DNS configured=${dns_config:-none} effective=${dns_effective:-none}"
   log "INFO" "PROXY $proxies"
@@ -729,8 +775,27 @@ transport_stats() {
   fi
 }
 
+# Both relay implementations return a bounded sample of DNS records. Ignore
+# literal IP probes, which did not involve a DNS query. A filtered answer may
+# coexist with a usable fallback from a different resolver.
+bound_dns_evidence() {
+  local tag host server answers usable errors fake result=unknown
+  while IFS=' ' read -r tag host server answers usable errors fake; do
+    [[ "$tag" == DNS && "$host" == host=* && "$server" == server=* && "$server" != server=literal ]] || continue
+    if [[ "${fake%%,*}" == fake=198.(18|19).<0-255>.<0-255> ]]; then
+      print -r -- fake-ip
+      return
+    elif [[ "$usable" == usable=none ]]; then
+      result=unusable
+    elif [[ "$result" == unknown && "${usable%%,*}" == usable=<0-255>.<0-255>.<0-255>.<0-255> ]]; then
+      result=usable
+    fi
+  done <<<"$1"
+  print -r -- "$result"
+}
+
 transport_diagnostics() {
-  local line portal_host
+  local line portal_host dns_lines=""
   [[ "$DIAG_COLLECTED" -eq 0 ]] || return 0
   DIAG_COLLECTED=1
   [[ -n "$TRANSPORT_PID" ]] || return 0
@@ -746,9 +811,11 @@ transport_diagnostics() {
     print -rp -- DIAG 2>/dev/null || return 0
   fi
   while IFS= read -r -t 1 -p line; do
-    [[ "$line" == END ]] && return 0
+    [[ "$line" == END ]] && break
+    [[ "$line" == "DNS "* ]] && dns_lines+="$line"$'\n'
     log "INFO" "$line"
   done
+  DIAG_DNS_BOUND="$(bound_dns_evidence "$dns_lines")"
 }
 
 transport_command() {
@@ -859,9 +926,22 @@ dns_servers_for_test() {
     sort -u
 }
 
+unbound_dns_evidence() {
+  local address result=failed
+  while IFS= read -r address; do
+    if [[ "$address" == 198.(18|19).<0-255>.<0-255> ]]; then
+      print -r -- fake-ip
+      return
+    elif [[ "$address" == <0-255>.<0-255>.<0-255>.<0-255> ]]; then
+      result=response
+    fi
+  done <<<"$1"
+  print -r -- "$result"
+}
+
 deep_diagnostics() {
   log "INFO" "PHASE deep-diagnostics"
-  local router server output rc address port level
+  local router server output rc address port level evidence
   router="$(current_router)"
 
   if [[ -n "$router" ]]; then
@@ -885,15 +965,19 @@ deep_diagnostics() {
     [[ -n "$server" ]] || continue
     rc=0
     output="$(dig @"$server" captive.apple.com A +time=2 +tries=1 +short 2>&1)" || rc=$?
-    if [[ "$rc" -eq 0 && -n "$output" ]]; then
-      if print -r -- "$output" | grep -Eq '^198\.(18|19)\.'; then
-        log "WARN" "DNS_TEST path=unbound server=$server status=fake-ip"
-      else
-        log "INFO" "DNS_TEST path=unbound server=$server status=response"
-      fi
-    else
-      log "WARN" "DNS_TEST path=unbound server=$server status=failed exit=$rc"
-    fi
+    evidence=failed
+    (( rc == 0 )) && evidence="$(unbound_dns_evidence "$output")"
+    case "$evidence" in
+      fake-ip)
+        DIAG_DNS_UNBOUND=fake-ip
+        log "WARN" "DNS_TEST path=unbound server=$server status=fake-ip" ;;
+      response)
+        [[ "$DIAG_DNS_UNBOUND" == fake-ip ]] || DIAG_DNS_UNBOUND=response
+        log "INFO" "DNS_TEST path=unbound server=$server status=response" ;;
+      failed)
+        [[ "$DIAG_DNS_UNBOUND" == unknown ]] && DIAG_DNS_UNBOUND=failed
+        log "WARN" "DNS_TEST path=unbound server=$server status=failed exit=$rc" ;;
+    esac
   done < <(dns_servers_for_test)
 
   for address in 1.1.1.1 8.8.8.8; do
@@ -1382,6 +1466,31 @@ verify_fingerprint() {
   fi
 }
 
+log_proxy_diagnosis() {
+  local -A proxy_text=(off 未开启 manual 已启用手动配置 auto 已启用自动配置 manual+auto 同时启用手动和自动配置 unknown 状态未知)
+  local -A route_text=(tunnel 检测到隧道路由 wifi "抽查的路由均经 Wi-Fi" other 有路由经过其他接口 unknown 路由信息不足)
+  local -A unbound_text=(fake-ip "返回疑似 Fake-IP" response 收到地址 failed 未收到地址 unknown 无样本)
+  local -A bound_text=(fake-ip "曾过滤疑似 Fake-IP" usable 解析到可用地址 unusable 有域名未解析到可用地址 unknown 无域名解析样本)
+  local summary advice=""
+  if [[ "$ACCESS_STATE" == network-changed ]]; then
+    advice="切网后请重新诊断。"
+  elif [[ "$DIAG_DNS_BOUND" == (fake-ip|unusable) && "$ACCESS_STATE" != verified ]]; then
+    advice="若认证受阻，请核对 Wi-Fi 的 DNS 和 VPN 过滤规则。"
+  elif [[ "$CAPTIVE_PROXY_CONFLICT" == 1 && "$ACCESS_STATE" != verified ]]; then
+    advice="系统认证助手近期有代理冲突迹象，可用独立窗口登录。"
+  elif [[ "$DIAG_DNS_UNBOUND" == (fake-ip|failed) ]]; then
+    advice="请以 Wi-Fi 通道的联网检查为准。"
+  elif [[ "$DIAG_ROUTE" == tunnel && "$ACCESS_STATE" != verified ]]; then
+    advice="若认证受阻，请核对 VPN 的路由和 DNS 规则。"
+  fi
+  summary="代理环境｜检查开始时系统代理${proxy_text[$DIAG_SYSTEM_PROXY]}，${route_text[$DIAG_ROUTE]}。未绑定 DNS 对照${unbound_text[$DIAG_DNS_UNBOUND]}，Wi-Fi 通道${bound_text[$DIAG_DNS_BOUND]}。$advice"
+  log "INFO" "PROXY_DIAG system=$DIAG_SYSTEM_PROXY route=$DIAG_ROUTE dns_unbound=$DIAG_DNS_UNBOUND dns_bound=$DIAG_DNS_BOUND"
+  log "INFO" "$summary"
+  if (( DIAGNOSE_ONLY && ! VERBOSE )); then
+    print -r -- "$summary"
+  fi
+}
+
 print_result() {
   local elapsed result
   elapsed=$(( $(date '+%s') - START_EPOCH ))
@@ -1438,6 +1547,7 @@ interrupt_run() {
 
 run_session() {
   local result_code=0
+  local DIAG_SYSTEM_PROXY=unknown DIAG_ROUTE=unknown DIAG_DNS_UNBOUND=unknown DIAG_DNS_BOUND=unknown
   acquire_session_lock || return 1
   if (( (DO_REPAIR || DO_RESTORE) && ! SNAPSHOT_READY )); then
     die "Could not load the Wi-Fi settings backup reader."
@@ -1542,6 +1652,7 @@ run_session() {
   transport_stats
   transport_diagnostics
   stop_transport
+  log_proxy_diagnosis
   verify_fingerprint
   print_result
   return "$result_code"

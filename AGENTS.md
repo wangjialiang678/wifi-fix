@@ -14,6 +14,7 @@
 - Tests: `tests/test.sh`
 - Anonymized design rationale: `docs/lessons-learned.md`
 - Direct operating and diagnosis guide: `docs/direct-guide.md`
+- Hotel Wi-Fi with Clash, Surge or VPNs: [user guide](docs/proxy-guide.md) and [agent troubleshooting](docs/agent-api.md#代理环境下的-agent-排障)
 
 ## Required behavior
 

@@ -2,7 +2,7 @@
 
 连上酒店、机场或咖啡店的 Wi-Fi，却没弹出登录页？Wi-Fi Fix 会查找网络提供的登录入口，最多打开一个认证窗口，并在登录后检查 Wi-Fi 是否已经联网。
 
-[English](README.en.md) · [使用与排障](docs/direct-guide.md) · [Agent 接口](docs/agent-api.md) · [版本记录](CHANGELOG.md)
+[English](README.en.md) · [使用与排障](docs/direct-guide.md) · [Clash 与 Surge](docs/proxy-guide.md) · [Agent 接口](docs/agent-api.md) · [版本记录](CHANGELOG.md)
 
 ## 下载 v2.0.0-beta.1
 
@@ -43,6 +43,7 @@
 
 ## 网络与隐私
 
+- **开着 Clash、Surge 或 VPN，酒店 Wi-Fi 没弹窗？** 先保留现有设置，点 **开始检查**。若想改善下次的系统自动弹窗，参阅[分流示例和验证方法](docs/proxy-guide.md)。Wi-Fi Fix 不会自动修改代理客户端规则。
 - 普通检查和仅诊断无需管理员权限，保留现有代理、DNS 和路由。部分 TUN、VPN 或企业网络策略可能影响认证。参阅[兼容性说明](docs/lessons-learned.md)和[验证清单](docs/verification.md)。
 - Wi-Fi Fix 无法绕过登录、付费或使用条款。遇到网页证书警告请停止操作，向网络提供方核实。
 - 仅在明确需要时使用命令行 `--repair`。它会修改网络配置并可能短暂断网，先阅读[修复与还原说明](docs/direct-guide.md#高级修复)。

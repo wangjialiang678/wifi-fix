@@ -43,6 +43,8 @@ For automation, run `./wifi-fix --events-json --diagnose` for newline-delimited 
 
 ## Network settings and privacy
 
+If the hotel sign-in window is missing with Clash, Surge or a VPN enabled, keep your settings and choose **开始检查** (Start check) first. Wi-Fi Fix leaves client rules alone. See the [optional Clash and Surge examples (Chinese)](docs/proxy-guide.md) for troubleshooting automatic sign-in prompts.
+
 Ordinary checks and diagnostics leave system settings unchanged. TUN, VPN or network policies can affect connectivity. The tool cannot bypass sign-in, fees or usage terms. Stop at certificate warnings. Advanced `--repair` requires administrator access, changes settings and can interrupt connectivity. Use `--restore` to retry a failed restore.
 
 Review **复制摘要** (Copy summary) before sharing. Keep logs, responses, snapshots and sign-in links private. Restore pending settings before removing the command or quitting and removing the app. Logs and backups are retained separately.

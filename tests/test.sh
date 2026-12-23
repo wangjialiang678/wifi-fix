@@ -213,6 +213,87 @@ LAST_STATE_FILE="$TMP_ROOT/proxy-disabled.zsh"
 scoped_restore_output="$(restore_network automatic)"
 grep -F "PROXY_VERIFY status=matched" "$RUN_LOG" >/dev/null || fail "nested scoped proxy settings must not be mistaken for a global proxy mismatch"
 
+# Proxy and DNS diagnoses are based on synthetic evidence only. In particular,
+# an interface existing is not evidence that traffic uses it; the route probes
+# below model a host with utun5 present while the sampled traffic stays on en0.
+assert_equal "off" "$(proxy_mode_from_fields "")" "no effective system proxy"
+assert_equal "off" "$(proxy_mode_from_fields $'HTTPEnable\t0\nHTTPSEnable\t0\nSOCKSEnable\t0\nProxyAutoConfigEnable\t0\nProxyAutoDiscoveryEnable\t0')" "all system proxy modes disabled"
+assert_equal "manual" "$(proxy_mode_from_fields $'HTTPEnable\t1\nHTTPProxy\tproxy-secret.example\nHTTPPort\t8080\nHTTPSEnable\t0\nSOCKSEnable\t0')" "manual system proxy enabled"
+assert_equal "auto" "$(proxy_mode_from_fields $'ProxyAutoConfigEnable\t1\nProxyAutoConfigURLString\thttp://secret.example/proxy.pac?token=private\nProxyAutoDiscoveryEnable\t0')" "automatic system proxy enabled"
+assert_equal "manual+auto" "$(proxy_mode_from_fields $'HTTPEnable\t1\nProxyAutoConfigEnable\t1')" "manual and automatic system proxies enabled"
+assert_equal "unknown" "$(proxy_mode_from_fields $'HTTPEnable\tYes')" "invalid system proxy enable value"
+
+assert_equal "wifi" "$(proxy_route_mode en0 en0 en0 en0)" "routes remain on Wi-Fi while utun5 is present"
+assert_equal "tunnel" "$(proxy_route_mode en0 en0 utun5 en0)" "sampled route uses utun tunnel"
+assert_equal "other" "$(proxy_route_mode en0 en0 en1 en0)" "sampled route uses another interface"
+assert_equal "unknown" "$(proxy_route_mode en0 "" "" "")" "missing route evidence"
+assert_equal "unknown" "$(proxy_route_mode "" "" "" "")" "missing Wi-Fi device and route evidence"
+utun_inventory_log="$TMP_ROOT/utun-inventory.log"
+utun_inventory_route="$(
+  WIFI_DEVICE=en0
+  WIFI_SERVICE='Wi-Fi'
+  RUN_LOG="$utun_inventory_log"
+  VERBOSE=0
+  : >"$RUN_LOG"
+  command_output() {
+    if [[ "${1:-}" == ifconfig ]]; then
+      print -- 'utun5: flags=8051<UP,RUNNING>'
+    fi
+  }
+  configured_dns() { print -- "There aren't any DNS Servers set"; }
+  dhcp_option() { print -- 192.0.2.53; }
+  effective_dns() { print -- 192.0.2.53; }
+  proxy_summary() { print -- "$1=No:-:-"; }
+  effective_proxy_fields() { print -r -- $'HTTPEnable\t0'; }
+  current_ssid() { print -- '<redacted>'; }
+  current_ipv4() { print -- 192.0.2.10; }
+  current_router() { print -- 192.0.2.1; }
+  route_interface() { print -- en0; }
+  log_snapshot
+  print -- "$DIAG_ROUTE"
+)"
+assert_equal "wifi" "$utun_inventory_route" "utun interface inventory does not override sampled Wi-Fi routes"
+assert_equal "1" "$(grep -Fc 'TUN interfaces=utun5' "$utun_inventory_log" || true)" "diagnostic snapshot records utun inventory separately"
+
+assert_equal "fake-ip" "$(bound_dns_evidence 'DNS host=portal.test server=192.0.2.53 answers=198.18.0.1 usable=none errors=none fake=198.18.0.1')" "bound DNS Fake-IP evidence"
+assert_equal "unusable" "$(bound_dns_evidence 'DNS host=portal.test server=192.0.2.53 answers=0 usable=none errors=timeout')" "bound DNS without a usable answer"
+assert_equal "usable" "$(bound_dns_evidence 'DNS host=portal.test server=192.0.2.53 answers=1 usable=203.0.113.8 errors=0')" "bound DNS usable answer"
+assert_equal "unknown" "$(bound_dns_evidence 'DNS host=198.18.0.1 server=literal answers=1 usable=198.18.0.1 errors=0 fake=198.18.0.1')" "literal address probes are excluded from bound DNS evidence"
+assert_equal "fake-ip" "$(bound_dns_evidence $'DNS host=private-host?token=dns-secret server=192.0.2.53 answers=0 usable=none errors=timeout\nDNS host=portal.test server=192.0.2.54 answers=1 usable=198.19.255.254 errors=0 fake=198.19.255.254')" "bound Fake-IP takes precedence over earlier DNS failure"
+assert_equal "fake-ip" "$(bound_dns_evidence 'DNS host=portal.test server=192.0.2.53 answers=203.0.113.8 usable=203.0.113.8 errors=none fake=198.18.0.1')" "filtered Fake-IP remains visible alongside a usable fallback"
+assert_equal "unknown" "$(bound_dns_evidence "")" "missing bound DNS evidence"
+
+assert_equal "fake-ip" "$(unbound_dns_evidence $'198.18.0.1\n198.19.255.254')" "unbound DNS Fake-IP response"
+assert_equal "response" "$(unbound_dns_evidence $'captive.apple.com.\n203.0.113.8')" "unbound DNS normal address response"
+assert_equal "failed" "$(unbound_dns_evidence $'\n;; connection timed out; no servers could be reached')" "unbound DNS failure"
+
+# Feed raw source fields containing synthetic secrets through the classifiers,
+# then verify the concise terminal hint and shareable log only expose enums.
+proxy_diag_log="$TMP_ROOT/proxy-diagnosis.log"
+proxy_diag_terminal="$(
+  RUN_LOG="$proxy_diag_log"
+  DIAGNOSE_ONLY=1
+  VERBOSE=0
+  ACCESS_STATE=unconfirmed
+  CAPTIVE_PROXY_CONFLICT=0
+  DIAG_SYSTEM_PROXY="$(proxy_mode_from_fields $'HTTPEnable\t1\nHTTPProxy\tproxy-secret.example\nHTTPPort\t8080\nProxyAutoConfigURLString\thttp://pac.example/proxy.pac?token=pac-secret')"
+  DIAG_ROUTE="$(proxy_route_mode en0 en0 utun5 en0)"
+  DIAG_DNS_UNBOUND="$(unbound_dns_evidence '198.18.0.1')"
+  DIAG_DNS_BOUND="$(bound_dns_evidence 'DNS host=private-host?token=dns-secret server=192.0.2.53 answers=198.18.0.1 usable=none errors=none fake=198.18.0.1')"
+  : >"$RUN_LOG"
+  log_proxy_diagnosis
+)"
+proxy_diag_contents="$(cat "$proxy_diag_log")"
+assert_equal "1" "$([[ "$proxy_diag_terminal" == "代理环境｜"* ]] && print 1 || print 0)" "diagnosis terminal output is a concise Chinese hint"
+assert_equal "0" "$(grep -Fc "PROXY_DIAG" <<<"$proxy_diag_terminal" || true)" "diagnosis details stay in the log"
+assert_equal "1" "$(grep -Fc 'PROXY_DIAG system=manual route=tunnel dns_unbound=fake-ip dns_bound=fake-ip' "$proxy_diag_log" || true)" "diagnosis log records enum-only evidence"
+assert_equal "1" "$([[ "$proxy_diag_terminal" == *"疑似 Fake-IP"* && "$proxy_diag_terminal" == *"Wi-Fi 通道"* ]] && print 1 || print 0)" "Fake-IP and Wi-Fi DNS are reported as evidence"
+assert_equal "0" "$([[ "$proxy_diag_terminal" == *"认证失败"* ]] && print 1 || print 0)" "DNS evidence does not claim authentication failed"
+proxy_diag_all="$proxy_diag_terminal $proxy_diag_contents"
+assert_equal "0" "$([[ "$proxy_diag_all" == *"proxy-secret.example"* ]] && print 1 || print 0)" "proxy host is omitted from diagnosis output and log"
+assert_equal "0" "$([[ "$proxy_diag_all" == *"pac-secret"* ]] && print 1 || print 0)" "PAC URL query is omitted from diagnosis output and log"
+assert_equal "0" "$([[ "$proxy_diag_all" == *"dns-secret"* ]] && print 1 || print 0)" "DNS host query is omitted from diagnosis output and log"
+
 current_router() { print -- "192.0.2.1"; }
 CUSTOM_URLS=("http://custom.example/check" "http://198.51.100.1/")
 urls="$(probe_urls)"

@@ -29,7 +29,7 @@ cat > "$contents/Info.plist" <<PLIST
 <key>CFBundleIdentifier</key><string>org.wififix.app</string>
 <key>CFBundleName</key><string>Wi-Fi Fix</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>20001</string>
+<key>CFBundleVersion</key><string>20002</string>
 <key>CFBundleShortVersionString</key><string>${version%%-*}</string>
 <key>WiFiFixVersion</key><string>$version</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
